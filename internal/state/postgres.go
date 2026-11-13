@@ -484,6 +484,21 @@ func (p *Postgres) AnyOSMID(ctx context.Context, schema, table string, ids []int
 	return found, err
 }
 
+// claimComments comments the claim registry once, by its owner only (it
+// is shared by every sync in the database; another sync user may own it).
+var claimComments = func() string {
+	t := ClaimSchema + ".table_claim"
+	const table = `imposm-operator: the tables each sync in this database uses, so two syncs never write the same tables`
+	return `DO $$ BEGIN
+		IF pg_has_role(current_user, (SELECT relowner FROM pg_class WHERE oid = '` + t + `'::regclass), 'MEMBER')
+			AND obj_description('` + t + `'::regclass, 'pg_class') IS DISTINCT FROM '` + table + `' THEN
+			COMMENT ON TABLE ` + t + ` IS '` + table + `';
+			COMMENT ON COLUMN ` + t + `.owner IS 'The sync: <state schema>/<namespace>/<name>';
+			COMMENT ON COLUMN ` + t + `.tables IS 'Its tables as schema.table, in its import, production and backup schemas';
+			COMMENT ON COLUMN ` + t + `.updated_at IS 'When the sync last claimed them (shown in a conflict, to tell a sync that is gone)';
+		END IF; END $$`
+}()
+
 // ClaimSchema holds the table claim registry. It is fixed (independent of
 // the configured state schema) so every sync in the database sees it.
 const ClaimSchema = "imposm_operator"
@@ -500,6 +515,9 @@ func (p *Postgres) Claim(ctx context.Context, owner string, tables []string, kee
 					owner      text PRIMARY KEY,
 					tables     text[] NOT NULL,
 					updated_at timestamptz NOT NULL DEFAULT now())`); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, claimComments); err != nil {
 				return err
 			}
 			var (

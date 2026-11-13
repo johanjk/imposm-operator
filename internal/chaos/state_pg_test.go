@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/johanjk/imposm-operator/internal/state"
@@ -113,5 +114,42 @@ func TestEmptyTablesOnPostgres(t *testing.T) {
 	}
 	if got, err := store.EmptyTables(ctx, []string{"rail.osm_missing"}); err != nil || len(got) != 0 {
 		t.Fatalf("only missing: %v %v", got, err)
+	}
+}
+
+// TestCommentsOnPostgres: the state schema's tables and the claim registry
+// are commented, every column too.
+func TestCommentsOnPostgres(t *testing.T) {
+	if !Available() {
+		t.Skip("docker not available")
+	}
+	d := Docker{T: t}
+	pg, port := d.PostGIS("chaos-comments-pg", "")
+	ctx := context.Background()
+	store, err := state.OpenPostgres(ctx, fmt.Sprintf("host=127.0.0.1 port=%d user=osm password=secret dbname=osm sslmode=disable", port), "osm_state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Claim(ctx, "osm_state/ns/a", []string{"public.osm_a"}, true); err != nil {
+		t.Fatal(err)
+	}
+	out, err := d.PSQL(pg, "osm", `SELECT n.nspname || '.' || c.relname
+		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname IN ('osm_state', 'imposm_operator') AND c.relkind = 'r' AND obj_description(c.oid, 'pg_class') IS NULL
+		UNION ALL SELECT n.nspname || '.' || c.relname || '.' || a.attname
+		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+		WHERE n.nspname IN ('osm_state', 'imposm_operator') AND c.relkind = 'r' AND col_description(c.oid, a.attnum) IS NULL
+		UNION ALL SELECT 'tables: ' || count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname IN ('osm_state', 'imposm_operator') AND c.relkind = 'r'`)
+	if err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	if strings.TrimSpace(out) != "tables: 5" {
+		t.Fatalf("uncommented, or not every table there:\n%s", out)
 	}
 }

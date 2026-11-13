@@ -156,7 +156,10 @@ func (p *Postgres) Ensure(ctx context.Context) error {
 		if err := p.claim(ctx, tx); err != nil {
 			return err
 		}
-		return execAll(ctx, tx, stmts...)
+		if err := execAll(ctx, tx, stmts...); err != nil {
+			return err
+		}
+		return p.syncComments(ctx, tx)
 	})
 }
 
@@ -342,7 +345,10 @@ func (p *Postgres) EnsureViews(ctx context.Context, singleIDSpace bool, views []
 				unwanted = append(unwanted, p.t(name))
 			}
 		}
-		return p.dropViews(ctx, tx, unwanted, "")
+		if err := p.dropViews(ctx, tx, unwanted, ""); err != nil {
+			return err
+		}
+		return p.syncComments(ctx, tx)
 	})
 	if err == nil && len(conflicts) > 0 {
 		err = fmt.Errorf("osmmeta: no view for %s: the name is taken in %s by an object the operator did not create",
@@ -703,6 +709,10 @@ func (p *Postgres) LoadSnapshot(ctx context.Context, pbf string, pos Position) (
 			stmts = append(stmts, `CREATE VIEW `+p.t(name)+` AS `+v.def, `COMMENT ON VIEW `+p.t(name)+` IS `+lit(v.mark))
 		}
 		if err := execAll(ctx, tx, stmts...); err != nil {
+			return err
+		}
+		// the new element_meta and the recreated views have none yet
+		if err := p.syncComments(ctx, tx); err != nil {
 			return err
 		}
 		if p.cfg.HasHistory() {

@@ -297,6 +297,10 @@ func TestOSMMetaOnPostgres(t *testing.T) {
 	if ls, err := all.LoadSnapshot(ctx, snap, osmmeta.Position{Sequence: 100, Timestamp: t0, Source: "src-a"}); err != nil || ls.Elements != 4 {
 		t.Fatalf("all nodes snapshot: %+v %v", ls, err)
 	}
+	// the load swapped in a new element_meta: commented in the same
+	// transaction
+	expect(`SELECT obj_description('all_history.element_meta'::regclass, 'pg_class') IS NOT NULL,
+		col_description('all_history.element_meta'::regclass, 1) IS NOT NULL`, "true|true")
 	if err := all.ApplyDiffs(ctx, []osmmeta.DiffFile{{Path: day1, Sequence: 101}, {Path: day2, Sequence: 102}},
 		osmmeta.Position{Sequence: 102, Timestamp: t2, Source: "src-a"}); err != nil {
 		t.Fatal(err)
@@ -580,6 +584,28 @@ func TestOSMMetaOnPostgres(t *testing.T) {
 	}
 	expect(`SELECT string_agg(concat_ws(',', version, tags IS NULL), ' ' ORDER BY version) FROM osm_history.element_history WHERE osm_type = 'w' AND osm_id = 5`,
 		"5,t 6,f 7,f")
+
+	// every table, column, view and the join function is commented, also
+	// after snapshot loads replaced element_meta and the views; a view of a
+	// production table only has its metadata columns commented (the rest
+	// are the table's)
+	for _, schema := range []string{"osm_history", "pub_history"} {
+		// ours: the tables, element_changes, and views marked as the store's
+		expect(`WITH ours AS (SELECT c.oid, c.relname, obj_description(c.oid, 'pg_class') LIKE 'osmmeta view %' AS prod_view
+				FROM pg_class c WHERE c.relnamespace = $1::regnamespace
+				AND (c.relkind = 'r' OR c.relname = 'element_changes' OR obj_description(c.oid, 'pg_class') LIKE 'osmmeta view %'))
+			SELECT coalesce(string_agg(x, ', ' ORDER BY x), '') FROM (
+				SELECT relname AS x FROM ours WHERE obj_description(oid, 'pg_class') IS NULL
+				UNION ALL
+				SELECT o.relname || '.' || a.attname FROM ours o
+				JOIN pg_attribute a ON a.attrelid = o.oid AND a.attnum > 0 AND NOT a.attisdropped
+				WHERE col_description(o.oid, a.attnum) IS NULL
+				AND (NOT o.prod_view OR a.attname IN ('osm_version', 'osm_timestamp', 'osm_changeset'))) u`, "", schema)
+		expect(`SELECT count(*) FILTER (WHERE obj_description(oid, 'pg_proc') IS NULL), count(*) FROM pg_proc WHERE pronamespace = $1::regnamespace`, "0|1", schema)
+	}
+	expect(`SELECT count(*) FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+		WHERE c.relnamespace = 'pub_history'::regnamespace AND obj_description(c.oid, 'pg_class') LIKE 'osmmeta view %'
+		AND a.attname IN ('osm_version', 'osm_timestamp', 'osm_changeset') AND col_description(c.oid, a.attnum) IS NOT NULL`, "3")
 }
 
 func mustStore(t *testing.T, pool *pgxpool.Pool, cfg osmmeta.Config) *osmmeta.Postgres {

@@ -180,6 +180,13 @@ CREATE TABLE osm_history.position (stream text PRIMARY KEY, sequence bigint,
   "timestamp" timestamptz, source text, updated_at timestamptz);
 ```
 
+Every table, column, the `element_changes` view, the `element` function and
+the metadata columns of the views carry SQL comments (`\d+` in psql, or a
+database tool), from
+[`internal/osmmeta/comments.go`](../internal/osmmeta/comments.go): each run
+writes the ones missing or changed, and a snapshot load writes them on the
+new `element_meta` and views in its transaction.
+
 Deleted elements keep a row with `deleted = true` until `retention.deleted`
 or the next snapshot load. `deleted_at` is the replication timestamp of the
 diff that carried the deletion: within a minute of it with minutely diffs,

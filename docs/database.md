@@ -19,6 +19,10 @@ The runner connects as the sync's user (`database.user`, or `user` in
 | Takes advisory locks (one runner per sync, claims across syncs) | nothing extra |
 | Checks for the `postgis` extension and runs `CREATE EXTENSION postgis` only when it is missing | nothing, once an admin has created the extension |
 
+Its own tables (the state schema, `imposm_operator.table_claim` and the
+metadata schema) carry SQL comments on every table and column: `\d+` in
+psql shows what each holds. imposm's tables have none.
+
 It needs no superuser or role-management rights. `jsonb_tags` columns are
 `jsonb`, a built-in type; `hstore_tags` columns need the `hstore` extension,
 which neither imposm nor the operator creates.
