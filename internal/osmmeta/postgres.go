@@ -88,6 +88,15 @@ func (p *Postgres) Ensure(ctx context.Context) error {
 	add := func(s ...string) { stmts = append(stmts, s...) }
 	if p.cfg.Elements {
 		add(`CREATE TABLE IF NOT EXISTS ` + p.t(tMeta) + metaColumns)
+		// tables from before deleted_at: their deletions are dated by the
+		// upgrade (the diffs' times are gone), so retention.deleted keeps
+		// them longer, never shorter
+		add(`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = ` + lit(p.t(tMeta)) + `::regclass
+			AND attname = 'deleted_at' AND NOT attisdropped) THEN
+			ALTER TABLE ` + p.t(tMeta) + ` ADD COLUMN deleted_at timestamptz;
+			UPDATE ` + p.t(tMeta) + ` SET deleted_at = now() WHERE deleted;
+			DROP INDEX IF EXISTS ` + quote(p.cfg.Schema) + `.` + quote("element_meta_deleted") + `;
+			END IF; END $$`)
 		add(p.metaIndexes(tMeta, "")...)
 	}
 	if p.cfg.HasHistory() {
@@ -135,6 +144,13 @@ func (p *Postgres) Ensure(ctx context.Context) error {
 		} else {
 			add(`DROP INDEX IF EXISTS ` + quote(p.cfg.Schema) + `.` + textIdx)
 		}
+	}
+	if p.cfg.HasHistory() {
+		add(`DELETE FROM ` + p.t(tPosition) + ` WHERE stream = ` + lit(StreamElements) +
+			` AND NOT EXISTS (SELECT 1 FROM ` + p.t(tPosition) + ` WHERE stream = ` + lit(StreamHistory) + `)`)
+	} else {
+		// versions seen while the history is off are missing from it
+		add(`DELETE FROM ` + p.t(tPosition) + ` WHERE stream = ` + lit(StreamHistory))
 	}
 	return pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error {
 		if err := p.claim(ctx, tx); err != nil {
@@ -204,14 +220,14 @@ func firstLine(s string) string {
 const metaColumns = ` (
 	osm_type "char" NOT NULL, osm_id bigint NOT NULL, version integer NOT NULL,
 	"timestamp" timestamptz NOT NULL, changeset bigint, deleted boolean NOT NULL DEFAULT false,
-	sequence bigint NOT NULL)`
+	sequence bigint NOT NULL, deleted_at timestamptz)`
 
 // metaIndexDefs are the element metadata table's indexes: name and
 // definition.
 var metaIndexDefs = [][2]string{
 	{"element_meta_changeset", `(changeset)`},
 	{"element_meta_timestamp", `("timestamp")`},
-	{"element_meta_deleted", `("timestamp") WHERE deleted`},
+	{"element_meta_deleted_at", `(deleted_at) WHERE deleted`},
 }
 
 // metaIndexes of the element metadata table; suffix names a table being
@@ -689,6 +705,11 @@ func (p *Postgres) LoadSnapshot(ctx context.Context, pbf string, pos Position) (
 		if err := execAll(ctx, tx, stmts...); err != nil {
 			return err
 		}
+		if p.cfg.HasHistory() {
+			if err := p.setPos(ctx, tx, StreamHistory, pos); err != nil {
+				return err
+			}
+		}
 		return p.setPos(ctx, tx, StreamElements, pos)
 	})
 	if err != nil {
@@ -749,7 +770,7 @@ func (p *Postgres) ApplyDiffs(ctx context.Context, files []DiffFile, to Position
 		}
 		if _, err := tx.Exec(ctx, `CREATE TEMP TABLE osmmeta_chunk (
 			osm_type "char", osm_id bigint, version integer, "timestamp" timestamptz, changeset bigint,
-			action text, tagged boolean, sequence bigint, `+contentDDL+`) ON COMMIT DROP`); err != nil {
+			action text, tagged boolean, sequence bigint, diff_ts timestamptz, `+contentDDL+`) ON COMMIT DROP`); err != nil {
 			return err
 		}
 		var check MetadataCheck
@@ -758,7 +779,7 @@ func (p *Postgres) ApplyDiffs(ctx context.Context, files []DiffFile, to Position
 				err := ReadChangeFile(f.Path, ReadOptions{Content: p.cfg.Full()}, func(v *Version) error {
 					check.Add(v)
 					return emit(append([]any{typeStr(v.Type), v.ID, v.Version, v.Timestamp, nullID(v.Changeset),
-						v.Action, v.Tagged(), f.Sequence}, p.content(v)...))
+						v.Action, v.Tagged(), f.Sequence, tsArg(f.Timestamp)}, p.content(v)...))
 				})
 				if err != nil {
 					return err
@@ -766,7 +787,7 @@ func (p *Postgres) ApplyDiffs(ctx context.Context, files []DiffFile, to Position
 			}
 			return nil
 		})
-		cols := append([]string{"osm_type", "osm_id", "version", "timestamp", "changeset", "action", "tagged", "sequence"}, contentCols...)
+		cols := append([]string{"osm_type", "osm_id", "version", "timestamp", "changeset", "action", "tagged", "sequence", "diff_ts"}, contentCols...)
 		_, err = tx.CopyFrom(ctx, pgx.Identifier{"osmmeta_chunk"}, cols, rs)
 		rs.drain()
 		if err != nil {
@@ -781,28 +802,57 @@ func (p *Postgres) ApplyDiffs(ctx context.Context, files []DiffFile, to Position
 			return `(c.osm_type <> 'n' OR ` + fmt.Sprint(p.cfg.AllNodes) + ` OR q.any_tagged
 				OR EXISTS (SELECT 1 FROM ` + p.t(table) + ` x WHERE x.osm_type = 'n' AND x.osm_id = c.osm_id))`
 		}
-		stmts := []string{`CREATE TEMP TABLE osmmeta_q ON COMMIT DROP AS
+		// A deletion is dated by its diff, not by its own timestamp: diffs
+		// derived by comparing two extracts (regional extracts', e.g.
+		// Geofabrik's) carry the last version
+		// before the deletion, with that version's timestamp, and an element
+		// that left the extract's area looks the same.
+		stmts := []string{`UPDATE osmmeta_chunk c SET diff_ts = m.ts
+			FROM (SELECT sequence, max("timestamp") AS ts FROM osmmeta_chunk GROUP BY 1) m
+			WHERE c.diff_ts IS NULL AND c.sequence = m.sequence`,
+			`CREATE TEMP TABLE osmmeta_q ON COMMIT DROP AS
 			SELECT osm_type, osm_id, bool_or(tagged) AS any_tagged FROM osmmeta_chunk GROUP BY 1, 2`,
-			`INSERT INTO ` + p.t(tMeta) + ` (osm_type, osm_id, version, "timestamp", changeset, deleted, sequence)
+			// the newest version wins, and of the same version (a derived
+			// deletion repeats it) the later diff; a replayed diff never
+			// undoes a later one
+			`INSERT INTO ` + p.t(tMeta) + ` (osm_type, osm_id, version, "timestamp", changeset, deleted, deleted_at, sequence)
 			 SELECT DISTINCT ON (c.osm_type, c.osm_id) c.osm_type, c.osm_id, c.version, c."timestamp", c.changeset,
-				c.action = 'delete', c.sequence
+				c.action = 'delete', CASE WHEN c.action = 'delete' THEN c.diff_ts END, c.sequence
 			 FROM osmmeta_chunk c JOIN osmmeta_q q USING (osm_type, osm_id)
 			 WHERE ` + keep(tMeta) + `
-			 ORDER BY c.osm_type, c.osm_id, c.version DESC
+			 ORDER BY c.osm_type, c.osm_id, c.version DESC, c.sequence DESC
 			 ON CONFLICT (osm_type, osm_id) DO UPDATE SET version = EXCLUDED.version, "timestamp" = EXCLUDED."timestamp",
-				changeset = EXCLUDED.changeset, deleted = EXCLUDED.deleted, sequence = EXCLUDED.sequence
-			 WHERE ` + p.t(tMeta) + `.version <= EXCLUDED.version`}
+				changeset = EXCLUDED.changeset, deleted = EXCLUDED.deleted, deleted_at = EXCLUDED.deleted_at, sequence = EXCLUDED.sequence
+			 WHERE ` + p.t(tMeta) + `.version < EXCLUDED.version
+				OR (` + p.t(tMeta) + `.version = EXCLUDED.version AND ` + p.t(tMeta) + `.sequence <= EXCLUDED.sequence)`}
 		if p.cfg.HasHistory() {
 			stmts = append(stmts,
+				// in diff order, so of two rows of one version (an edit, then
+				// its derived deletion) the edit is kept
 				`INSERT INTO `+p.t(tHistory)+` (osm_type, osm_id, version, "timestamp", changeset, action, sequence, tags, lon, lat, nodes, members)
 				 SELECT c.osm_type, c.osm_id, c.version, c."timestamp", c.changeset, c.action, c.sequence, c.tags, c.lon, c.lat, c.nodes, c.members
 				 FROM osmmeta_chunk c JOIN osmmeta_q q USING (osm_type, osm_id)
 				 WHERE `+keep(tHistory)+`
+				 ORDER BY c.sequence
 				 ON CONFLICT DO NOTHING`,
-				p.supersededSQL("osmmeta_q"))
+				p.supersededSQL("osmmeta_q"),
+				// a derived deletion has no version of its own: the version it
+				// repeats is replaced at the deletion
+				`INSERT INTO `+p.t(tSuperseded)+` (osm_type, osm_id, version, superseded_at)
+				 SELECT c.osm_type, c.osm_id, c.version, c.diff_ts
+				 FROM osmmeta_chunk c JOIN `+p.t(tHistory)+` h USING (osm_type, osm_id, version)
+				 WHERE c.action = 'delete' AND h.action <> 'delete'
+				 ON CONFLICT DO NOTHING`,
+				// an element back after a derived deletion (it re-entered the
+				// extract's area) is current again in the same version
+				`DELETE FROM `+p.t(tSuperseded)+` s USING `+p.t(tMeta)+` m JOIN osmmeta_q q USING (osm_type, osm_id)
+				 WHERE NOT m.deleted AND s.osm_type = m.osm_type AND s.osm_id = m.osm_id AND s.version = m.version`)
 		}
 		if err := execAll(ctx, tx, stmts...); err != nil {
 			return err
+		}
+		if to.Sequence < cur.Sequence { // a replay: the position stays
+			return nil
 		}
 		return p.setPos(ctx, tx, StreamElements, to)
 	})
@@ -891,7 +941,7 @@ func (p *Postgres) Prune(ctx context.Context, now time.Time, budget time.Duratio
 		)
 	}
 	if p.cfg.Elements {
-		del := `WITH e AS (SELECT osm_type, osm_id FROM ` + p.t(tMeta) + ` WHERE deleted AND "timestamp" < $1 LIMIT ` + fmt.Sprint(pruneBatch/10) + `)`
+		del := `WITH e AS (SELECT osm_type, osm_id FROM ` + p.t(tMeta) + ` WHERE deleted AND deleted_at < $1 LIMIT ` + fmt.Sprint(pruneBatch/10) + `)`
 		if p.cfg.HasHistory() {
 			del += `, s AS (DELETE FROM ` + p.t(tSuperseded) + ` u USING e WHERE u.osm_type = e.osm_type AND u.osm_id = e.osm_id),
 			h AS (DELETE FROM ` + p.t(tHistory) + ` x USING e WHERE x.osm_type = e.osm_type AND x.osm_id = e.osm_id)`

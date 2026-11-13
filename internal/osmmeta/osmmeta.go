@@ -78,8 +78,13 @@ type Position struct {
 
 // Streams in the position table.
 const (
-	StreamOwner      = "owner" // Source: who uses the schema (Config.Owner)
-	StreamElements   = "elements"
+	StreamOwner    = "owner" // Source: who uses the schema (Config.Owner)
+	StreamElements = "elements"
+	// StreamHistory: the history has its baselines, from the snapshot load
+	// at Sequence. Without it (history turned on, or on again, after the
+	// element metadata was loaded) Ensure drops the elements position, so
+	// the snapshot is loaded again and the history starts with baselines.
+	StreamHistory    = "history"
 	StreamChangesets = "changesets"
 	StreamPruned     = "pruned"     // Timestamp: the last finished pruning
 	StreamContent    = "content"    // Timestamp: content cleared up to here
@@ -188,10 +193,11 @@ func (e *ErrSchemaOwned) Error() string {
 }
 
 // ErrNoMetadata: changesets are kept but the snapshot or a diff has no
-// changeset ids to join them by (the public Geofabrik downloads strip them).
+// changeset ids to join them by (extracts published without user metadata,
+// e.g. Geofabrik's public downloads, strip them).
 // Without changesets such a source is accepted: versions and timestamps are
 // kept, the changeset column stays NULL.
-var ErrNoMetadata = errors.New("changesets are on but the source has no changeset ids in its elements (public Geofabrik downloads strip them): use a source with full metadata, or turn changesets off to keep versions and timestamps only")
+var ErrNoMetadata = errors.New("changesets are on but the source has no changeset ids in its elements (extracts published without user metadata strip them): use a source with full metadata, or turn changesets off to keep versions and timestamps only")
 
 // MetadataCheck counts the versions of a snapshot or diff chunk: a source
 // without changeset ids is refused while changesets are on.
@@ -218,6 +224,10 @@ func (c *MetadataCheck) Err(changesets bool) error {
 type DiffFile struct {
 	Path     string
 	Sequence int64
+	// Timestamp of the diff's replication state: when the diff's data ends.
+	// It dates the deletions the diff carries (Deleted). Zero: the newest
+	// element timestamp in the diff instead.
+	Timestamp time.Time
 }
 
 // LoadStats of a snapshot load.

@@ -192,15 +192,16 @@ func (r *run) metaElements(res *MetadataResult, note func(string, ...any)) bool 
 		}
 		from, to := pos.Sequence+1, min(pos.Sequence+chunk, prod.Sequence)
 		r.Progress.Step(StepMetadata, fmt.Sprintf("diffs %d-%d", from, to))
-		paths, toState, err := r.fetchDiffs(from, to)
+		paths, states, err := r.fetchDiffs(from, to)
 		if err != nil {
 			note("element metadata: %v", err)
 			return false
 		}
 		files := make([]osmmeta.DiffFile, len(paths))
 		for i, p := range paths {
-			files[i] = osmmeta.DiffFile{Path: p, Sequence: from + int64(i)}
+			files[i] = osmmeta.DiffFile{Path: p, Sequence: from + int64(i), Timestamp: states[i].Timestamp}
 		}
+		toState := states[len(states)-1]
 		next := osmmeta.Position{Sequence: to, Timestamp: toState.Timestamp, Source: source}
 		if err := r.Metadata.ApplyDiffs(r.ctx, files, next); err != nil {
 			if errors.Is(err, osmmeta.ErrNoMetadata) {

@@ -146,6 +146,80 @@ func TestOSMMetaOnPostgres(t *testing.T) {
 	expect(`SELECT osm_type::text, osm_id, version, "timestamp" = $1, changeset IS NULL FROM pub_history.element_meta`, "w|1|2|true|true", tb)
 	expect(`SELECT string_agg(version::text || ':' || action, ',' ORDER BY version) FROM pub_history.element_history`, "1:baseline,2:modify")
 
+	// Geofabrik's diffs are derived from two extracts: a deletion carries
+	// the last version before it, with that version's (old) timestamp. It
+	// is dated by its diff: deleted_at, the version's replacement, and
+	// retention.deleted all go by the diff's time.
+	pubCfg := osmmeta.Config{Schema: "pub_history", Owner: "imposm_operator/pub", Elements: true, History: osmmeta.HistoryVersions}
+	td := tb.Add(400 * 24 * time.Hour)
+	derived := func(seq int64, action string, ts time.Time) {
+		t.Helper()
+		f := filepath.Join(dir, fmt.Sprintf("bare-%d.osc.gz", seq))
+		if err := osmmetatest.WriteOSC(f, []osmmetatest.Change{
+			{Action: action, Version: osmmeta.Version{Type: 'w', ID: 1, Version: 2, Timestamp: tb, Nodes: []int64{1, 2}, Tags: map[string]string{"railway": "rail"}}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := pub.ApplyDiffs(ctx, []osmmeta.DiffFile{{Path: f, Sequence: seq, Timestamp: ts}},
+			osmmeta.Position{Sequence: seq, Timestamp: ts, Source: "public"}); err != nil {
+			t.Fatalf("diff %d: %v", seq, err)
+		}
+	}
+	derived(102, "delete", td)
+	expect(`SELECT version, "timestamp" = $1, deleted, deleted_at = $2 FROM pub_history.element_meta`, "2|true|true|true", tb, td)
+	expect(`SELECT string_agg(version::text || ':' || action, ',' ORDER BY version) FROM pub_history.element_history`, "1:baseline,2:modify")
+	expect(`SELECT string_agg(version::text || ':' || (superseded_at = $1)::text, ',' ORDER BY version) FROM pub_history.history_superseded`,
+		"1:false,2:true", td)
+	// measured from the diff, not from the 400 days old version
+	prunePub := func(now time.Time) int64 {
+		t.Helper()
+		c := pubCfg
+		c.Retention = osmmeta.Retention{Deleted: 30 * 24 * time.Hour}
+		ps, err := mustStore(t, pool, c).Prune(ctx, now, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ps.Deleted
+	}
+	if n := prunePub(td.Add(24 * time.Hour)); n != 0 {
+		t.Fatalf("a deletion one day old pruned: %d rows", n)
+	}
+	// the element re-enters the extract's area in the same version: current
+	// again, its version no longer replaced; a replay of the deletion does
+	// not undo that
+	derived(103, "create", td.Add(24*time.Hour))
+	derived(102, "delete", td)
+	expect(`SELECT version, deleted, deleted_at IS NULL, sequence FROM pub_history.element_meta`, "2|false|true|103")
+	expect(`SELECT sequence FROM pub_history.position WHERE stream = 'elements'`, "103")
+	expect(`SELECT string_agg(version::text, ',' ORDER BY version) FROM pub_history.history_superseded`, "1")
+	derived(104, "delete", td.Add(2*24*time.Hour))
+	if n := prunePub(td.Add(40 * 24 * time.Hour)); n != 1 {
+		t.Fatalf("a deletion 38 days old: %d meta rows pruned", n)
+	}
+	expect(`SELECT count(*) FROM pub_history.element_meta`, "0")
+	expect(`SELECT count(*) FROM pub_history.element_history`, "0")
+
+	// a table from before deleted_at: the column is added, its deletions
+	// dated by the upgrade, the old index replaced
+	if _, err := pool.Exec(ctx, `CREATE SCHEMA old_history;
+		CREATE TABLE old_history.element_meta (osm_type "char" NOT NULL, osm_id bigint NOT NULL, version integer NOT NULL,
+			"timestamp" timestamptz NOT NULL, changeset bigint, deleted boolean NOT NULL DEFAULT false, sequence bigint NOT NULL,
+			CONSTRAINT element_meta_pkey PRIMARY KEY (osm_type, osm_id));
+		CREATE INDEX element_meta_deleted ON old_history.element_meta ("timestamp") WHERE deleted;
+		INSERT INTO old_history.element_meta VALUES ('w', 1, 2, '2015-01-01', NULL, true, 7), ('w', 2, 1, '2015-01-01', NULL, false, 0)`); err != nil {
+		t.Fatal(err)
+	}
+	upgrade := time.Now()
+	for i := 0; i < 2; i++ { // the second Ensure changes nothing
+		if err := mustStore(t, pool, osmmeta.Config{Schema: "old_history", Owner: "imposm_operator/old", Elements: true}).Ensure(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expect(`SELECT string_agg(osm_id || ':' || coalesce((deleted_at >= $1)::text, 'null'), ',' ORDER BY osm_id) FROM old_history.element_meta`,
+		"1:true,2:null", upgrade.Add(-time.Minute))
+	expect(`SELECT string_agg(indexname, ',' ORDER BY indexname) FROM pg_indexes WHERE schemaname = 'old_history' AND tablename = 'element_meta'`,
+		"element_meta_changeset,element_meta_deleted_at,element_meta_pkey,element_meta_timestamp")
+
 	snap := filepath.Join(dir, "s.osm.pbf")
 	err = osmmetatest.WritePBF(snap, &bbox, 100, t0, []osmmeta.Version{
 		{Type: 'n', ID: 1, Version: 2, Timestamp: t0, Changeset: 10, Lat: 59.5, Lon: 10.5, Tags: map[string]string{"railway": "switch", "ref": "S1"}},
@@ -231,6 +305,57 @@ func TestOSMMetaOnPostgres(t *testing.T) {
 		"1,4 2,2 3,1")
 	expect(`SELECT string_agg(concat_ws(',', osm_id, version, action), ' ' ORDER BY osm_id, version) FROM all_history.element_history WHERE osm_type = 'n' AND osm_id <> 1`,
 		"2,1,baseline 2,2,modify 3,1,create")
+
+	// history turned on after the element metadata was loaded: the snapshot
+	// is loaded again (the elements position is dropped), so the history
+	// starts with baselines; turned off and on again, the same
+	lateCfg := osmmeta.Config{Schema: "late_history", Owner: "imposm_operator/late", Elements: true}
+	late := mustStore(t, pool, lateCfg)
+	lateLoaded := func() bool {
+		t.Helper()
+		_, ok, err := late.Position(ctx, osmmeta.StreamElements)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	lateEnsure := func(history string) {
+		t.Helper()
+		c := lateCfg
+		c.History = history
+		late = mustStore(t, pool, c)
+		if err := late.Ensure(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lateLoad := func() {
+		t.Helper()
+		if _, err := late.LoadSnapshot(ctx, snap, osmmeta.Position{Sequence: 100, Timestamp: t0, Source: "src-a"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := late.ApplyDiffs(ctx, []osmmeta.DiffFile{{Path: day1, Sequence: 101}}, osmmeta.Position{Sequence: 101, Timestamp: t1, Source: "src-a"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lateEnsure("")
+	lateLoad()
+	lateEnsure(osmmeta.HistoryVersions)
+	if lateLoaded() {
+		t.Fatal("history turned on: the snapshot must be loaded again for its baselines")
+	}
+	lateLoad()
+	lateEnsure(osmmeta.HistoryVersions)
+	if !lateLoaded() {
+		t.Fatal("history with baselines: no reload")
+	}
+	expect(`SELECT count(*) FILTER (WHERE action = 'baseline'), count(*) FROM late_history.element_history`, "3|7")
+	lateEnsure("")
+	lateEnsure(osmmeta.HistoryVersions)
+	if lateLoaded() {
+		t.Fatal("history turned off and on: the snapshot must be loaded again")
+	}
+	lateLoad()
+	expect(`SELECT count(*) FROM late_history.history_breaks`, "1")
 
 	apply() // a replay changes nothing
 	if after := snapshotOf(); after != before {

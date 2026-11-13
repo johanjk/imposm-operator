@@ -1295,10 +1295,11 @@ func (r *run) applyDiffs(w *workspace, production bool) error {
 		chunkNo++
 		r.Progress.Step(StepDownloadDiffs, fmt.Sprintf("diffs %d-%d", from, to))
 		r.Progress.Chunk(chunkNo, max(chunks, chunkNo), from, to)
-		files, toState, err := r.fetchDiffs(from, to)
+		files, states, err := r.fetchDiffs(from, to)
 		if err != nil {
 			return err
 		}
+		toState := states[len(states)-1]
 		cfg, err := r.imposmConfig(w, production)
 		if err != nil {
 			return err
@@ -1506,32 +1507,33 @@ func (r *run) diffPath(seq int64) (string, error) {
 	return r.path("diffs", filepath.FromSlash(p)+".osc.gz"), nil
 }
 
-func (r *run) fetchDiffs(from, to int64) ([]string, osm.State, error) {
+// fetchDiffs downloads diffs from..to; it returns their paths and states.
+func (r *run) fetchDiffs(from, to int64) ([]string, []osm.State, error) {
 	var (
-		files []string
-		last  osm.State
+		files  []string
+		states []osm.State
 	)
 	for seq := from; seq <= to; seq++ {
 		dst, err := r.diffPath(seq)
 		if err != nil {
-			return nil, last, err
+			return nil, nil, err
 		}
 		st, err := r.Upstream.FetchDiff(r.ctx, seq, dst)
 		if errors.Is(err, download.ErrNotFound) {
-			return nil, last, &GapError{Seq: seq}
+			return nil, nil, &GapError{Seq: seq}
 		}
 		if err != nil {
-			return nil, last, fmt.Errorf("diff %d: %w", seq, err)
+			return nil, nil, fmt.Errorf("diff %d: %w", seq, err)
 		}
 		// imposm reads the sequence from the .state.txt next to each file.
 		statePath := strings.TrimSuffix(dst, ".osc.gz") + ".state.txt"
 		if err := fsutil.WriteFileAtomic(statePath, []byte(osm.FormatState(st)), 0o644); err != nil {
-			return nil, last, err
+			return nil, nil, err
 		}
 		files = append(files, dst)
-		last = st
+		states = append(states, st)
 	}
-	return files, last, nil
+	return files, states, nil
 }
 
 // cleanupDiffs deletes downloaded diffs up to upTo, keeping those another

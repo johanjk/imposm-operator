@@ -70,6 +70,12 @@ func TestMetadataFollowsProduction(t *testing.T) {
 	if want := seqRange(snap+1, h.Fixture.HeadSequence); !slices.Equal(md.Applied, want) || len(md.Loads) != 1 {
 		t.Fatalf("applied %v (want %v), loads %v", md.Applied, want, md.Loads)
 	}
+	// each diff comes with its replication time, which dates its deletions
+	for _, seq := range md.Applied {
+		if ts := md.DiffTimes[seq]; ts.IsZero() || !ts.Before(time.Now()) {
+			t.Fatalf("diff %d applied with replication time %v", seq, ts)
+		}
+	}
 	if left := diffFiles(t, h.DataDir); len(left) != 0 {
 		t.Fatalf("diff files left: %v", left)
 	}

@@ -144,6 +144,7 @@ CREATE TABLE osm_history.element_meta (
   changeset bigint,
   deleted boolean NOT NULL DEFAULT false,
   sequence bigint NOT NULL,             -- replication sequence it came from (0: snapshot)
+  deleted_at timestamptz,               -- deleted: the time of the diff that deleted it
   PRIMARY KEY (osm_type, osm_id));
 
 -- history.mode versions or full: every version seen, append-only
@@ -174,14 +175,30 @@ CREATE TABLE osm_history.changesets (
   tags jsonb NOT NULL,                  -- created_by, source, hashtags, ...
   bbox geometry(Polygon, 4326));
 
--- where each stream is: elements, changesets, pruned, content, missing, bbox
+-- where each stream is: elements, history, changesets, pruned, content, missing, bbox
 CREATE TABLE osm_history.position (stream text PRIMARY KEY, sequence bigint,
   "timestamp" timestamptz, source text, updated_at timestamptz);
 ```
 
-Deleted elements keep a row with `deleted = true` (version and changeset of
-the deletion) until `retention.deleted` or the next snapshot load, so "what
-deleted this switch" can be answered.
+Deleted elements keep a row with `deleted = true` until `retention.deleted`
+or the next snapshot load. `deleted_at` is the replication timestamp of the
+diff that carried the deletion: within a minute of it with minutely diffs,
+within a day with daily ones. The version, timestamp and changeset depend on
+the source:
+
+- **Replication diffs** (planet, minutely or hourly): the deletion's own
+  version and changeset, so "what deleted this switch" can be answered.
+- **Diffs derived by comparing two extracts** (regional extracts' diffs,
+  e.g. Geofabrik's, public and internal): a `<delete>` repeats the last
+  version before the deletion, with that version's timestamp (often years
+  old) and changeset. An element that only
+  left the extract's area looks the same, and comes back as a `create` of
+  the same version when it re-enters it. Likewise an element that enters
+  the area (e.g. the nodes of a way that now crosses the border) arrives as
+  a `create`, or a `modify` when the snapshot lacked it, with its existing
+  version and old timestamp: in the history these are true versions, but
+  `create` means "appeared in the extract", not "created in OSM" (Norway,
+  sequence 4969: 433 such `create` rows, 14 `modify`, 723 deletions).
 
 ### Indexes
 
@@ -192,7 +209,7 @@ Chosen from the queries the tables serve, and nothing more: every index on
 -- element_meta: PK (osm_type, osm_id) serves the joins and the upserts
 (changeset)                              -- "what did changeset X touch", changeset retention
 ("timestamp")                            -- "edited since"
-("timestamp") WHERE deleted              -- retention.deleted
+(deleted_at) WHERE deleted               -- retention.deleted
 -- element_history: PK serves one element's trail in order, the changes
 -- view (previous version = next PK entry) and ON CONFLICT DO NOTHING
 (changeset)
@@ -358,11 +375,12 @@ once a day ──▶ retention, and the count of missing changesets
 ```
 
 - **Diff chunks are transactions**: the chunk is copied into a temporary
-  table, then `element_meta` is upserted (a row is only replaced by the
-  same or a newer version), history rows are inserted with `ON CONFLICT DO
-  NOTHING`, the superseded rows written, and the position advanced. A
-  replayed chunk changes nothing; a chunk that leaves a gap after the
-  position (or comes from another source) is refused.
+  table, then `element_meta` is upserted (a row is only replaced by a newer
+  version, or the same version from the same or a later diff), history rows
+  are inserted with `ON CONFLICT DO NOTHING`, the superseded rows written,
+  and the position advanced. A replayed chunk changes nothing and leaves
+  the position where it is; a chunk that leaves a gap after the position
+  (or comes from another source) is refused.
 - **Kills**: a run killed between imposm's commit and the metadata
   transaction leaves the metadata behind production; the next run catches
   up. The next diffs the metadata needs (at most `maxDiffsPerRun`, so a
@@ -389,6 +407,12 @@ once a day ──▶ retention, and the count of missing changesets
 - **First import, or enabling `metadata` on an existing sync**: the
   snapshot on the volume is loaded (or downloaded), then the diffs from its
   sequence to production's are applied. imposm's tables are not re-imported.
+- **Turning `history` on later**, or on again after it was off: the history
+  would start without baselines (or with a hole), so the snapshot is loaded
+  again (the `history` position records that the history has its
+  baselines; without it the elements position is dropped). A kept history
+  records the hole as a break. Switching from `versions` to `full` keeps
+  the rows as they are: content starts with the next versions.
 - **Re-imports** (mapping, SRID, prefix changes): the elements did not
   change, so the metadata is kept and keeps following production.
 - **Source changes** (another snapshot or replication URL): the metadata
@@ -406,7 +430,11 @@ History starts at the snapshot: each element's state then is one
 version's edit, which may be years old); every later version is appended as
 diffs arrive, with the `.osc` action. Every version in a diff is recorded,
 including intermediate ones when a diff holds several versions of one
-element.
+element. Derived diffs (regional extracts') hold only the state at their
+end, so a daily one skips the versions in between, and their deletions add
+no row: the deleted version is marked replaced (`history_superseded`) at
+the deletion's diff time instead, and is current again if the element
+re-enters the area.
 
 With `history.mode: full` each row holds the element's content in that
 version, so any two versions can be compared without OpenStreetMap's API,
@@ -433,7 +461,7 @@ and they combine:
 |---|---|---|
 | `maxAge` | versions replaced longer ago than this | the **next** version's timestamp: an element unchanged for ten years keeps its only row |
 | `maxVersions` | all but the newest N versions of an element | |
-| `deleted` | the whole history and metadata of an element deleted in OSM longer ago | the deletion's timestamp |
+| `deleted` | the whole history and metadata of an element deleted in OSM longer ago | `deleted_at`, the deletion's diff time (a derived deletion's own timestamp is the last edit's) |
 | `content` (`full`) | the content columns of replaced versions; the row stays, so the trail degrades to `versions` | the next version's timestamp |
 | `changesets.retention` | changesets closed longer ago that no kept metadata or history row refers to | `closed_at` |
 
@@ -480,8 +508,11 @@ granted to `PUBLIC` by default); see [database.md](database.md).
   NULL changesets when they are off), diffs with replays and a refused
   gap, untagged nodes (left out with `tagged`, kept with `all`), the
   changes view, the join function, changesets reopening and closing,
-  every retention rule, a source change with its history break and
-  superseded rows, a schema owned by another user
+  every retention rule, deletions from derived diffs (dated by their diff,
+  undone when the element re-enters, not undone by a replay), the upgrade
+  of a table from before `deleted_at`, history turned on late and off
+  and on again (the snapshot loaded again for baselines), a source change with its history
+  break and superseded rows, a schema owned by another user
   (refused), another sync's views left alone, and a view name taken by
   another object (that table skipped, the others kept).
 - Engine (`internal/engine/metadata_test.go`): the metadata follows

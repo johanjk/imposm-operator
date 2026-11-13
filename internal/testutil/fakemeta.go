@@ -21,8 +21,10 @@ type FakeMeta struct {
 	Pos       map[string]osmmeta.Position
 	// Loads are the snapshot sequences loaded; Applied every diff sequence
 	// applied (replays appear twice).
-	Loads      []int64
-	Applied    []int64
+	Loads   []int64
+	Applied []int64
+	// DiffTimes: the replication timestamp each applied diff came with.
+	DiffTimes  map[int64]time.Time
 	Elements   map[string]int32 // "n/1" -> version
 	Changesets map[int64]osmmeta.Changeset
 	Prunes     int
@@ -37,7 +39,8 @@ type FakeMeta struct {
 
 // NewFakeMeta returns an empty FakeMeta.
 func NewFakeMeta() *FakeMeta {
-	return &FakeMeta{Pos: map[string]osmmeta.Position{}, Elements: map[string]int32{}, Changesets: map[int64]osmmeta.Changeset{}}
+	return &FakeMeta{Pos: map[string]osmmeta.Position{}, Elements: map[string]int32{}, Changesets: map[int64]osmmeta.Changeset{},
+		DiffTimes: map[int64]time.Time{}}
 }
 
 func key(v *osmmeta.Version) string { return fmt.Sprintf("%c/%d", v.Type, v.ID) }
@@ -142,7 +145,8 @@ func (f *FakeMeta) ApplyDiffs(_ context.Context, files []osmmeta.DiffFile, to os
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	// as the real store: replays are harmless, gaps are refused
-	if cur, ok := f.Pos[osmmeta.StreamElements]; !ok || cur.Source != to.Source || files[0].Sequence > cur.Sequence+1 {
+	cur, ok := f.Pos[osmmeta.StreamElements]
+	if !ok || cur.Source != to.Source || files[0].Sequence > cur.Sequence+1 {
 		return fmt.Errorf("fake: diffs from %d applied at position %d", files[0].Sequence, cur.Sequence)
 	}
 	for k, v := range updates {
@@ -150,8 +154,11 @@ func (f *FakeMeta) ApplyDiffs(_ context.Context, files []osmmeta.DiffFile, to os
 	}
 	for _, df := range files {
 		f.Applied = append(f.Applied, df.Sequence)
+		f.DiffTimes[df.Sequence] = df.Timestamp
 	}
-	f.Pos[osmmeta.StreamElements] = to
+	if to.Sequence >= cur.Sequence {
+		f.Pos[osmmeta.StreamElements] = to
+	}
 	return nil
 }
 
