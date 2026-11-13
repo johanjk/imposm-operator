@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/johanjk/imposm-operator/internal/mapping"
 	"github.com/johanjk/imposm-operator/internal/osmmeta"
 	"github.com/johanjk/imposm-operator/internal/state"
 	"github.com/johanjk/imposm-operator/internal/strutil"
@@ -116,7 +117,19 @@ func (r *run) metaScope(note func(string, ...any)) *osmmeta.Scope {
 		note("element metadata scope: %v", err)
 		return nil
 	}
-	return &osmmeta.Scope{Match: w.mapping.MatchScope()}
+	return scopeOf(w.mapping)
+}
+
+// scopeOf converts a mapping's match rules for the store.
+func scopeOf(m *mapping.Result) *osmmeta.Scope {
+	s := &osmmeta.Scope{Rules: map[byte][]osmmeta.Rule{}}
+	for typ, rules := range m.MatchRules() {
+		for _, r := range rules {
+			s.Rules[typ] = append(s.Rules[typ], osmmeta.Rule{Match: r.Match, Require: r.Require, Reject: r.Reject,
+				RequireRegexp: r.RequireRegexp, RejectRegexp: r.RejectRegexp, RelationTypes: r.RelationTypes})
+		}
+	}
+	return s
 }
 
 // viewsDown drops the metadata views before imposm moves production's

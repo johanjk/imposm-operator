@@ -86,52 +86,118 @@ func (r *Result) KeyColumns(table string) (id, geometry string) {
 	return "", ""
 }
 
-// MatchScope is what the tables' mappings match, per element type ('n',
-// 'w', 'r'): tag key -> values, with imposm's "__any__" for any key or
-// value. An element imposm puts in a table has one of these tags (filters,
-// relation types and geometry checks only take more out), so it bounds the
-// elements the metadata needs (elements: mapped).
-func (r *Result) MatchScope() map[byte]map[string][]string {
-	out := map[byte]map[string][]string{}
+// MatchRule is one table's mapping for one element type with the table's
+// tag filters, as imposm applies them: see osmmeta.Rule.
+type MatchRule struct {
+	Match         map[string][]string
+	Require       map[string][]string
+	Reject        map[string][]string
+	RequireRegexp map[string]string
+	RejectRegexp  map[string]string
+	RelationTypes []string
+}
+
+// MatchRules are, per element type ('n', 'w', 'r'), the rules an element
+// must pass to reach a table: one of the table's mapped tags (imposm's
+// "__any__" for any key or value) and its filters (require, reject, their
+// regexp forms, exclude_tags as reject), and for relations the table's
+// relation_types (a polygon table without them: multipolygon, boundary or
+// land_area). Left out: imposm's checks on a way's closedness (area and
+// linear tags) and geometry, so the rules accept a superset of what imposm
+// imports. They bound the elements the metadata needs (elements: mapped).
+func (r *Result) MatchRules() map[byte][]MatchRule {
+	out := map[byte][]MatchRule{}
 	kindType := [kinds]byte{nodes: 'n', ways: 'w', relations: 'r'}
-	add := func(kind int, kvs []map[string]any) {
-		typ := kindType[kind]
-		if out[typ] == nil {
-			out[typ] = map[string][]string{}
+	str := func(v any) string {
+		if s, ok := v.(string); ok {
+			return s
 		}
-		for _, kv := range kvs {
-			for key, vals := range kv {
-				for _, v := range asList(vals) {
-					s, ok := v.(string)
-					if !ok {
-						s = fmt.Sprint(v)
-					}
-					if !slices.Contains(out[typ][key], s) {
-						out[typ][key] = append(out[typ][key], s)
-					}
-				}
+		return fmt.Sprint(v)
+	}
+	values := func(m map[string]any) map[string][]string {
+		if len(m) == 0 {
+			return nil
+		}
+		out := map[string][]string{}
+		for k, vals := range m {
+			for _, v := range asList(vals) {
+				out[k] = append(out[k], str(v))
+			}
+			if out[k] == nil {
+				out[k] = []string{}
 			}
 		}
+		return out
+	}
+	regexps := func(m map[string]any) map[string]string {
+		if len(m) == 0 {
+			return nil
+		}
+		out := map[string]string{}
+		for k, v := range m {
+			out[k] = str(v)
+		}
+		return out
 	}
 	sections := map[int][]string{nodes: {"points"}, ways: {"linestrings", "polygons"}, relations: {"polygons"}}
 	for _, name := range keys(asMap(r.doc["tables"])) {
 		t := asMap(asMap(r.doc["tables"])[name])
 		typ, _ := t["type"].(string)
-		for _, kind := range tableKinds(typ, t) {
-			if typ != "geometry" {
-				add(kind, tableMappings(t, ""))
-				continue
-			}
-			for _, sec := range sections[kind] {
-				if _, ok := asMap(t["type_mappings"])[sec]; ok {
-					add(kind, tableMappings(t, sec))
+		f := asMap(t["filters"])
+		base := MatchRule{Require: values(asMap(f["require"])), Reject: values(asMap(f["reject"])),
+			RequireRegexp: regexps(asMap(f["require_regexp"])), RejectRegexp: regexps(asMap(f["reject_regexp"]))}
+		for _, kv := range asList(f["exclude_tags"]) {
+			if pair := asList(kv); len(pair) == 2 {
+				if base.Reject == nil {
+					base.Reject = map[string][]string{}
 				}
+				k := str(pair[0])
+				base.Reject[k] = append(base.Reject[k], str(pair[1]))
 			}
 		}
-	}
-	for _, m := range out {
-		for k := range m {
-			slices.Sort(m[k])
+		var relTypes []string
+		if rt, ok := t["relation_types"]; ok {
+			relTypes = []string{}
+			for _, v := range asList(rt) {
+				relTypes = append(relTypes, str(v))
+			}
+		} else if typ == "polygon" {
+			relTypes = []string{"multipolygon", "boundary", "land_area"}
+		}
+		for _, kind := range tableKinds(typ, t) {
+			var maps []map[string]any
+			if typ != "geometry" {
+				maps = tableMappings(t, "")
+			} else {
+				for _, sec := range sections[kind] {
+					if _, ok := asMap(t["type_mappings"])[sec]; ok {
+						maps = append(maps, tableMappings(t, sec)...)
+					}
+				}
+			}
+			match := map[string][]string{}
+			for _, m := range maps {
+				for k, vals := range values(m) {
+					for _, v := range vals {
+						if !slices.Contains(match[k], v) {
+							match[k] = append(match[k], v)
+						}
+					}
+				}
+			}
+			if len(match) == 0 {
+				continue
+			}
+			for k := range match {
+				slices.Sort(match[k])
+			}
+			rule := base
+			rule.Match = match
+			if kind == relations {
+				rule.RelationTypes = relTypes
+			}
+			typ := kindType[kind]
+			out[typ] = append(out[typ], rule)
 		}
 	}
 	return out

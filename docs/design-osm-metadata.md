@@ -358,16 +358,24 @@ SELECT name, osm_version, osm_timestamp FROM osm_history.osm_stations WHERE name
   10 % of the nodes; every node an imposm point table can hold).
 - `all`: also untagged nodes, about ten times the rows. Answers "which
   changeset moved a node of this way".
-- `mapped`: only elements with a tag the mapping's tables match on, per
+- `mapped`: only elements one of the mapping's tables can take, per
   element type: a node needs a key and value a point table (or a geometry
   table's `points`) maps, a way one a linestring or polygon table maps, a
   relation one a relation, relation member or polygon (multipolygon) table
-  maps; `__any__` as in imposm. This does not repeat imposm's matching: it
-  ignores filters, relation types and geometry checks, which only take
-  elements out, so it keeps a superset of what reaches a table and never
-  drops one that does. For a narrow mapping it is a fraction of `tagged`
-  (measured on the Norway extract with a narrow mapping of about 30
-  tables: 3.0 M of 17.3 M elements).
+  maps (`__any__` as in imposm), and the element must pass that table's
+  filters as imposm applies them: `require`, `reject`, their `_regexp`
+  forms, `exclude_tags`, and for relations `relation_types` (a polygon
+  table without them: `multipolygon`, `boundary` or `land_area`). These
+  are tag rules, the same in imposm's code and here. Left out are imposm's
+  checks that need the geometry (a closed way with area or linear tags,
+  invalid polygons, unbuildable relations), so `mapped` keeps a superset of
+  what reaches a table and never drops one that does. For a narrow mapping
+  it is a fraction of `tagged`. Measured on the Norway extract with a
+  narrow mapping (about 30 tables): 3.0 M of 17.3 M elements by the mapped
+  tags alone, 2.08 M with the filters (a table matching every waterway
+  and requiring `tunnel=culvert` alone accounted for most of the
+  difference), against 2.08 M elements in its tables: 273 kept elements
+  reach no table.
 
 An element that has rows keeps them, whatever its later versions' tags: a
 node that loses its tags, or a track its `railway` tag, keeps its trail.
@@ -383,8 +391,9 @@ for good, out of every view and retention rule. The load rebuilds
 indexed and swapped in, which frees the disk space at once (a `DELETE`
 would keep the table's size and write every deleted row to the WAL).
 Switching an existing sync to `mapped` is how its history shrinks: with
-that narrow mapping, from 17.3 M to 3.0 M history rows (6.3 GB to 1.1 GB)
-and the whole database from 9.4 GB to 2.5 GB, in a 5 minute run. With `mapped`
+that narrow mapping, from 17.3 M to 2.1 M history rows (6.3 GB to
+0.69 GB) and the whole database from 9.4 GB to 2.0 GB, in a few minutes'
+run. With `mapped`
 the scope is the **deployed** import's mapping: while a mapping change is
 re-imported the metadata keeps production's scope, and takes the new one
 once the new import is deployed. A mapping change that does not change what
@@ -568,21 +577,21 @@ granted to `PUBLIC` by default); see [database.md](database.md).
 | Table | Rows | Size with indexes |
 |---|---|---|
 | `element_meta`, `tagged` | 17.3 M (measured) | 2.0 GB (measured) |
-| `element_meta`, `mapped` (narrow mapping) | 3.0 M (measured) | 0.36 GB (measured) |
+| `element_meta`, `mapped` (narrow mapping) | 2.1 M (measured) | 0.25 GB (measured) |
 | `element_meta`, `all` | ~120 M | ~12 GB |
 | `element_history`, `full`, baseline, `tagged` | 17.3 M (measured) | 6.3 GB (measured) |
-| `element_history`, `full`, baseline, `mapped` (narrow mapping) | 3.0 M (measured) | 1.1 GB (measured) |
+| `element_history`, `full`, baseline, `mapped` (narrow mapping) | 2.1 M (measured) | 0.69 GB (measured) |
 | `element_history`, `full`, per year, `tagged` | ~4–5 M | ~1.5–2 GB |
-| `element_history`, `full`, per year, `mapped` (narrow mapping) | ~0.3 M | ~0.12 GB |
+| `element_history`, `full`, per year, `mapped` (narrow mapping) | ≤ 0.3 M | ≤ 0.12 GB |
 | `changesets`, Norway bbox, per year | ~300 k | ~0.3 GB |
 
 Measured on the public Norway extract (November 2026: 4.3 M nodes, 12.2 M
 ways, 0.8 M relations; no changeset ids, which a source with metadata adds
 as one `bigint` per row). The yearly growth is from the 30 daily diffs
-4940-4969: 5-79 k elements a day (typically about 10 k), of which the narrow
-mapping's scope matched 305-1434 (mean 805), at about 365 bytes per history
-row with indexes. `versions` rows are about a third of `full` ones. `all`
-and `changesets` are estimates.
+4940-4969: 5-79 k elements a day (typically about 10 k), of which the
+narrow mapping's tags matched 305-1434 (mean 805; fewer pass its filters),
+at about 365 bytes per history row with indexes. `versions` rows are about
+a third of `full` ones. `all` and `changesets` are estimates.
 
 ## Open questions
 

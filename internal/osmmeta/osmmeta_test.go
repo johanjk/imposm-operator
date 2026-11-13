@@ -253,42 +253,64 @@ func readGz(b []byte) ([]osmmeta.Changeset, error) {
 	return osmmeta.ReadChangesets(zr)
 }
 
-// TestScope: a scope accepts an element by its type's tags, with __any__
-// for any key or value; its fingerprint ignores order and duplicates.
+// TestScope: a scope accepts an element by a rule of its type: a mapped
+// tag (__any__ for any key or value) and every filter of that rule, as
+// imposm applies them; its fingerprint ignores order and duplicates.
 func TestScope(t *testing.T) {
-	s := &osmmeta.Scope{Match: map[byte]map[string][]string{
-		'n': {"railway": {"switch", "signal"}, "shop": {osmmeta.AnyTag}},
-		'w': {"railway": {"rail"}},
-		'r': {osmmeta.AnyTag: {"train"}},
-	}}
+	rules := func() map[byte][]osmmeta.Rule {
+		return map[byte][]osmmeta.Rule{
+			'n': {
+				{Match: map[string][]string{"railway": {"switch", "signal"}}, Require: map[string][]string{"ref": {osmmeta.AnyTag}}},
+				{Match: map[string][]string{"shop": {osmmeta.AnyTag}}, Reject: map[string][]string{"disused": {"yes"}}},
+			},
+			'w': {
+				{Match: map[string][]string{"waterway": {"stream", "river"}}, Require: map[string][]string{"tunnel": {"culvert"}},
+					RejectRegexp: map[string]string{"name": "^Old "}},
+			},
+			'r': {
+				{Match: map[string][]string{osmmeta.AnyTag: {"train"}}, RelationTypes: []string{"route"}},
+				{Match: map[string][]string{"landuse": {"railway"}}, RequireRegexp: map[string]string{"operator": "(?i)^example"}},
+			},
+		}
+	}
+	s := &osmmeta.Scope{Rules: rules()}
 	for _, c := range []struct {
 		typ  byte
 		tags map[string]string
 		want bool
 	}{
 		{'n', map[string]string{"railway": "switch", "ref": "S1"}, true},
-		{'n', map[string]string{"railway": "rail"}, false}, // a way's value
-		{'w', map[string]string{"railway": "rail"}, true},
-		{'w', map[string]string{"railway": "switch"}, false},
+		{'n', map[string]string{"railway": "switch"}, false},
+		{'n', map[string]string{"railway": "rail", "ref": "x"}, false},
 		{'n', map[string]string{"shop": "kiosk"}, true},
+		{'n', map[string]string{"shop": "kiosk", "disused": "yes"}, false},
+		{'n', map[string]string{"shop": "kiosk", "disused": "no"}, true},
 		{'n', nil, false},
-		{'r', map[string]string{"route": "train"}, true},
-		{'r', map[string]string{"route": "bus"}, false},
+		{'w', map[string]string{"waterway": "stream"}, false},
+		{'w', map[string]string{"waterway": "stream", "tunnel": "culvert"}, true},
+		{'w', map[string]string{"waterway": "stream", "tunnel": "culvert", "name": "Old Bekk"}, false},
+		{'w', map[string]string{"railway": "switch", "ref": "S1"}, false},
+		{'r', map[string]string{"type": "route", "route": "train"}, true},
+		{'r', map[string]string{"type": "route_master", "route_master": "train"}, false},
+		{'r', map[string]string{"type": "multipolygon", "landuse": "railway", "operator": "Example Infra"}, true},
+		{'r', map[string]string{"type": "multipolygon", "landuse": "railway"}, false},
 	} {
 		if got := s.Keeps(c.typ, c.tags); got != c.want {
 			t.Errorf("%c %v: %v", c.typ, c.tags, got)
 		}
 	}
-	same := &osmmeta.Scope{Match: map[byte]map[string][]string{
-		'r': {osmmeta.AnyTag: {"train"}},
-		'w': {"railway": {"rail", "rail"}},
-		'n': {"shop": {osmmeta.AnyTag}, "railway": {"signal", "switch"}},
-	}}
+	same := &osmmeta.Scope{Rules: rules()}
+	same.Rules['n'][0], same.Rules['n'][1] = same.Rules['n'][1], same.Rules['n'][0]
+	same.Rules['w'][0].Match["waterway"] = []string{"river", "stream", "river"}
 	if s.Fingerprint() != same.Fingerprint() {
 		t.Error("equal scopes, different fingerprints")
 	}
-	same.Match['w']["railway"] = []string{"rail", "tram"}
+	same.Rules['w'][0].Require = nil
 	if s.Fingerprint() == same.Fingerprint() {
-		t.Error("different scopes, equal fingerprints")
+		t.Error("a filter removed, equal fingerprints")
+	}
+	bad := &osmmeta.Scope{Rules: map[byte][]osmmeta.Rule{'n': {{Match: map[string][]string{"a": {"b"}}, RequireRegexp: map[string]string{"x": "("}}}}}
+	if bad.Err() == nil || bad.Keeps('n', map[string]string{"a": "b", "x": "y"}) {
+		t.Error("an invalid regexp must be refused")
 	}
 }

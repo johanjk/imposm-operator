@@ -281,11 +281,13 @@ generalized_tables:
 	}
 }
 
-// TestMatchScope: per element type, the tags any table matches on: point
-// tables feed nodes, linestrings ways, polygons ways and (multipolygon)
-// relations, relation tables relations, and a geometry table per
-// type_mappings section; mappings (plural) count too.
-func TestMatchScope(t *testing.T) {
+// TestMatchRules: per element type, one rule per table with the tags it
+// matches on and its filters: point tables feed nodes, linestrings ways,
+// polygons ways and relations (multipolygon, boundary, land_area unless
+// relation_types), relation tables relations, and a geometry table per
+// type_mappings section; mappings (plural) count too, exclude_tags is a
+// reject.
+func TestMatchRules(t *testing.T) {
 	part := `
 tables:
   switches:
@@ -295,8 +297,9 @@ tables:
     mapping: {railway: [switch]}
   tracks:
     type: linestring
-    columns: [{name: osm_id, type: id}, {name: geometry, type: geometry}]
-    mapping: {railway: [rail, tram]}
+    columns: [{name: osm_id, type: id}, {name: geometry, type: geometry}, {name: tram, key: tram, type: string}, {name: name, key: name, type: string}]
+    filters: {reject: {tram: ["yes"]}, reject_regexp: {name: "^Old "}, exclude_tags: [[tram, "no"]]}
+    mapping: {railway: [tram, rail]}
   areas:
     type: polygon
     columns: [{name: osm_id, type: id}, {name: geometry, type: geometry}]
@@ -322,12 +325,24 @@ tables:
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[byte]map[string][]string{
-		'n': {"railway": {"switch"}, "public_transport": {"platform"}, "shop": {"__any__"}},
-		'w': {"railway": {"platform", "rail", "tram"}, "landuse": {"railway"}},
-		'r': {"landuse": {"railway"}, "route": {"train"}},
+	want := map[byte][]MatchRule{
+		'n': {
+			{Match: map[string][]string{"shop": {"__any__"}}},
+			{Match: map[string][]string{"public_transport": {"platform"}}},
+			{Match: map[string][]string{"railway": {"switch"}}, Require: map[string][]string{"ref": {"__any__"}}},
+		},
+		'w': {
+			{Match: map[string][]string{"landuse": {"railway"}}},
+			{Match: map[string][]string{"railway": {"platform"}}},
+			{Match: map[string][]string{"railway": {"rail", "tram"}}, Reject: map[string][]string{"tram": {"yes", "no"}},
+				RejectRegexp: map[string]string{"name": "^Old "}},
+		},
+		'r': {
+			{Match: map[string][]string{"landuse": {"railway"}}, RelationTypes: []string{"multipolygon", "boundary", "land_area"}},
+			{Match: map[string][]string{"route": {"train"}}, RelationTypes: []string{"route"}},
+		},
 	}
-	if got := r.MatchScope(); !reflect.DeepEqual(got, want) {
-		t.Fatalf("got  %v\nwant %v", got, want)
+	if got := r.MatchRules(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got  %+v\nwant %+v", got, want)
 	}
 }

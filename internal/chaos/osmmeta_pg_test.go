@@ -344,7 +344,7 @@ func TestOSMMetaOnPostgres(t *testing.T) {
 	upCfg := allCfg
 	upCfg.AllNodes, upCfg.Mapped = false, true
 	up := mustStore(t, pool, upCfg)
-	up.SetScope(&osmmeta.Scope{Match: map[byte]map[string][]string{'n': {"railway": {"switch"}}, 'w': {"railway": {"rail"}}}})
+	up.SetScope(&osmmeta.Scope{Rules: map[byte][]osmmeta.Rule{'n': {{Match: map[string][]string{"railway": {"switch"}}}}, 'w': {{Match: map[string][]string{"railway": {"rail"}}}}}})
 	if err := up.Ensure(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -361,7 +361,7 @@ func TestOSMMetaOnPostgres(t *testing.T) {
 	if err := mapped.Ensure(ctx); !errors.Is(err, osmmeta.ErrNoScope) {
 		t.Fatalf("mapped without a scope: %v", err)
 	}
-	railScope := &osmmeta.Scope{Match: map[byte]map[string][]string{'n': {"railway": {"switch"}}, 'w': {"railway": {"rail"}}}}
+	railScope := &osmmeta.Scope{Rules: map[byte][]osmmeta.Rule{'n': {{Match: map[string][]string{"railway": {"switch"}}}}, 'w': {{Match: map[string][]string{"railway": {"rail"}}}}}}
 	mapped.SetScope(railScope)
 	if err := mapped.Ensure(ctx); err != nil {
 		t.Fatal(err)
@@ -382,7 +382,7 @@ func TestOSMMetaOnPostgres(t *testing.T) {
 	expect(`SELECT count(*) FROM mapped_history.element_history`, "6") // 2 baselines, n1 v3 v4, w5 v4 v5
 	expect(`SELECT source = 'mapped ' || $1 FROM mapped_history.position WHERE stream = 'scope'`, "true", railScope.Fingerprint())
 	// the deployed mapping gained routes: loaded again, with the route
-	routeScope := &osmmeta.Scope{Match: map[byte]map[string][]string{'n': {"railway": {"switch"}}, 'w': {"railway": {"rail"}}, 'r': {"type": {"route"}}}}
+	routeScope := &osmmeta.Scope{Rules: map[byte][]osmmeta.Rule{'n': {{Match: map[string][]string{"railway": {"switch"}}}}, 'w': {{Match: map[string][]string{"railway": {"rail"}}}}, 'r': {{Match: map[string][]string{"type": {"route"}}}}}}
 	mapped.SetScope(routeScope)
 	if err := mapped.Ensure(ctx); err != nil {
 		t.Fatal(err)

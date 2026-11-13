@@ -34,6 +34,9 @@ func (p *Postgres) scopeID() (string, error) {
 	case p.cfg.Mapped && p.scope == nil:
 		return "", ErrNoScope
 	case p.cfg.Mapped:
+		if err := p.scope.Err(); err != nil {
+			return "", fmt.Errorf("osmmeta: mapping scope: %w", err)
+		}
 		return "mapped " + p.scope.Fingerprint(), nil
 	case p.cfg.AllNodes:
 		return "all", nil

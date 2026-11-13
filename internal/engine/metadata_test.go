@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -270,16 +269,16 @@ func TestMetadataScopeFollowsProduction(t *testing.T) {
 	h, md := metaHarness(t)
 	h.Spec.Metadata.Elements = v1.MetadataElementsMapped
 	snap := h.Fixture.SnapshotSequence
-	old := h.Mapping.MatchScope()
-	lastScope := func() map[byte]map[string][]string {
+	old := scopeOf(h.Mapping)
+	lastScope := func() string {
 		t.Helper()
 		if len(md.Scopes) == 0 || md.Scopes[len(md.Scopes)-1] == nil {
 			t.Fatalf("no scope given: %v", md.Scopes)
 		}
-		return md.Scopes[len(md.Scopes)-1].Match
+		return md.Scopes[len(md.Scopes)-1].Fingerprint()
 	}
 	mustOK(t, h.Run(engine.ActionSync))
-	if got := lastScope(); !reflect.DeepEqual(got, old) {
+	if got := lastScope(); got != old {
 		t.Fatalf("scope %v, want the mapping's %v", got, old)
 	}
 	// without the buildings table: a smaller scope
@@ -294,7 +293,7 @@ func TestMetadataScopeFollowsProduction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reflect.DeepEqual(m.MatchScope(), old) {
+	if scopeOf(m) == old {
 		t.Fatal("test mapping change does not change the scope")
 	}
 	h.Mapping = m
@@ -304,7 +303,7 @@ func TestMetadataScopeFollowsProduction(t *testing.T) {
 		r := h.Run(engine.ActionSync)
 		mustOK(t, r)
 		if r.Phase == v1.PhaseReimporting {
-			if got := lastScope(); !reflect.DeepEqual(got, old) {
+			if got := lastScope(); got != old {
 				t.Fatalf("run %d, re-import in progress: scope %v, want production's %v", i, got, old)
 			}
 			continue
@@ -312,9 +311,21 @@ func TestMetadataScopeFollowsProduction(t *testing.T) {
 		if i == 0 {
 			t.Fatal("the mapping change deployed in one run: nothing tested")
 		}
-		if got := lastScope(); !reflect.DeepEqual(got, m.MatchScope()) {
+		if got := lastScope(); got != scopeOf(m) {
 			t.Fatalf("after the deploy: scope %v, want the new mapping's", got)
 		}
 		return
 	}
+}
+
+// scopeOf: the fingerprint of the scope a store gets for mapping m.
+func scopeOf(m *mapping.Result) string {
+	s := &osmmeta.Scope{Rules: map[byte][]osmmeta.Rule{}}
+	for typ, rules := range m.MatchRules() {
+		for _, r := range rules {
+			s.Rules[typ] = append(s.Rules[typ], osmmeta.Rule{Match: r.Match, Require: r.Require, Reject: r.Reject,
+				RequireRegexp: r.RequireRegexp, RejectRegexp: r.RejectRegexp, RelationTypes: r.RelationTypes})
+		}
+	}
+	return s.Fingerprint()
 }
