@@ -22,7 +22,7 @@ const (
 // comment.
 var objectComments = map[string]map[string]string{
 	tMeta: {
-		"": `Latest version of each OSM element the sync keeps (imposm-operator spec.metadata), one row per element. ` +
+		"": `Latest version of each OSM element the sync keeps (imposm-operator spec.metadata; which elements: position stream scope), one row per element. ` +
 			`Join imposm's rows through element(osm_id, geometry).`,
 		"osm_type":  cOSMType,
 		"osm_id":    cOSMID,
@@ -72,7 +72,7 @@ var objectComments = map[string]map[string]string{
 		"":             `Every retention pass that deleted or cleared rows, so pruned versions do not look as if they never existed`,
 		"id":           `Row id`,
 		"at":           `When`,
-		"rule":         `maxAge, maxVersions, deleted, content or changesets (spec.metadata retention settings)`,
+		"rule":         `maxAge, maxVersions, deleted, content or changesets (spec.metadata retention settings), or scope (elements outside a new scope)`,
 		"cutoff":       `Rows replaced, deleted or closed before this were affected`,
 		"rows_deleted": `Rows deleted`,
 		"rows_cleared": `Rows whose content columns (tags, lon, lat, nodes, members) were cleared`,
@@ -90,7 +90,8 @@ var objectComments = map[string]map[string]string{
 	},
 	tPosition: {
 		"": `Where each stream of the metadata is. Streams: owner (source: the sync using this schema), elements, ` +
-			`history (the history's baselines came from this snapshot load), changesets, pruned, content, missing, bbox, prunedrows`,
+			`history (the history's baselines came from this snapshot load), scope (which elements are kept: tagged, all, or mapped ` +
+			`and a fingerprint of what the mapping matches), changesets, pruned, content, missing, bbox, prunedrows`,
 		"stream":     `Stream name`,
 		"sequence":   `Replication sequence reached (missing, prunedrows: a count)`,
 		"timestamp":  `Data time reached`,

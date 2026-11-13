@@ -81,6 +81,7 @@ func (r *run) syncMetadata() {
 		note("waits for a deployed import")
 		return
 	}
+	r.Metadata.SetScope(r.metaScope(note))
 	if err := r.Metadata.Ensure(r.ctx); err != nil {
 		note("metadata tables: %v", err)
 		return
@@ -101,6 +102,21 @@ func (r *run) syncMetadata() {
 		note("views: %v", err)
 	}
 	res.Current = current && res.Invalid == ""
+}
+
+// metaScope is what the deployed import's mapping matches (elements:
+// mapped follows production, not the spec, until a re-import is deployed);
+// nil when its mapping cannot be read (a store that needs it refuses).
+func (r *run) metaScope(note func(string, ...any)) *osmmeta.Scope {
+	if !r.MetadataElements {
+		return nil
+	}
+	w, err := r.workspaceFor(r.dep)
+	if err != nil {
+		note("element metadata scope: %v", err)
+		return nil
+	}
+	return &osmmeta.Scope{Match: w.mapping.MatchScope()}
 }
 
 // viewsDown drops the metadata views before imposm moves production's

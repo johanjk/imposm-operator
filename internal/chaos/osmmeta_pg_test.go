@@ -310,6 +310,117 @@ func TestOSMMetaOnPostgres(t *testing.T) {
 	expect(`SELECT string_agg(concat_ws(',', osm_id, version, action), ' ' ORDER BY osm_id, version) FROM all_history.element_history WHERE osm_type = 'n' AND osm_id <> 1`,
 		"2,1,baseline 2,2,modify 3,1,create")
 
+	// elements: all, from before the scope position: taken as it is; turned
+	// to tagged, the snapshot is loaded again
+	allCfg := osmmeta.Config{Schema: "all_history", Owner: "imposm_operator/all", Elements: true, AllNodes: true, History: osmmeta.HistoryVersions}
+	allPos := func() bool {
+		t.Helper()
+		_, ok, err := all.Position(ctx, osmmeta.StreamElements)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	expect(`SELECT source FROM all_history.position WHERE stream = 'scope'`, "all")
+	if _, err := pool.Exec(ctx, `DELETE FROM all_history.position WHERE stream = 'scope'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := mustStore(t, pool, allCfg).Ensure(ctx); err != nil || !allPos() {
+		t.Fatalf("all, no scope position: reloaded (%v)", err)
+	}
+	expect(`SELECT source FROM all_history.position WHERE stream = 'scope'`, "all")
+	tagCfg := allCfg
+	tagCfg.AllNodes = false
+	if err := mustStore(t, pool, tagCfg).Ensure(ctx); err != nil || allPos() {
+		t.Fatalf("all turned to tagged: not loaded again (%v)", err)
+	}
+
+	// a history from before the scope position switched to mapped: loaded
+	// again, and the trails outside the scope go (the untagged nodes, the
+	// route)
+	if _, err := pool.Exec(ctx, `DELETE FROM all_history.position WHERE stream = 'scope'`); err != nil {
+		t.Fatal(err)
+	}
+	upCfg := allCfg
+	upCfg.AllNodes, upCfg.Mapped = false, true
+	up := mustStore(t, pool, upCfg)
+	up.SetScope(&osmmeta.Scope{Match: map[byte]map[string][]string{'n': {"railway": {"switch"}}, 'w': {"railway": {"rail"}}}})
+	if err := up.Ensure(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := up.LoadSnapshot(ctx, snap, osmmeta.Position{Sequence: 100, Timestamp: t0, Source: "src-a"}); err != nil {
+		t.Fatal(err)
+	}
+	expect(`SELECT string_agg(DISTINCT osm_type::text || osm_id, ' ') FROM all_history.element_history`, "n1 w5")
+	expect(`SELECT rule FROM all_history.history_retention`, "scope")
+
+	// elements: mapped keeps the elements the deployed mapping's tables
+	// match on (here switches and rail tracks), and those kept before
+	mapCfg := osmmeta.Config{Schema: "mapped_history", Owner: "imposm_operator/mapped", Elements: true, Mapped: true, History: osmmeta.HistoryFull, IndexTags: true}
+	mapped := mustStore(t, pool, mapCfg)
+	if err := mapped.Ensure(ctx); !errors.Is(err, osmmeta.ErrNoScope) {
+		t.Fatalf("mapped without a scope: %v", err)
+	}
+	railScope := &osmmeta.Scope{Match: map[byte]map[string][]string{'n': {"railway": {"switch"}}, 'w': {"railway": {"rail"}}}}
+	mapped.SetScope(railScope)
+	if err := mapped.Ensure(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ls, err := mapped.LoadSnapshot(ctx, snap, osmmeta.Position{Sequence: 100, Timestamp: t0, Source: "src-a"}); err != nil || ls.Elements != 2 {
+		t.Fatalf("mapped snapshot: %+v %v", ls, err) // n1 and w5, not the untagged node or the route
+	}
+	// one diff per chunk: day 2 alone has the switch only untagged
+	if err := mapped.ApplyDiffs(ctx, []osmmeta.DiffFile{{Path: day1, Sequence: 101}}, osmmeta.Position{Sequence: 101, Timestamp: t1, Source: "src-a"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mapped.ApplyDiffs(ctx, []osmmeta.DiffFile{{Path: day2, Sequence: 102}}, osmmeta.Position{Sequence: 102, Timestamp: t2, Source: "src-a"}); err != nil {
+		t.Fatal(err)
+	}
+	// the switch kept its rows when it lost its tags (day 2); the new
+	// untagged node and the route's deletion are not in scope
+	expect(`SELECT string_agg(osm_type::text || osm_id || 'v' || version, ' ' ORDER BY osm_type, osm_id) FROM mapped_history.element_meta`, "n1v4 w5v5")
+	expect(`SELECT count(*) FROM mapped_history.element_history`, "6") // 2 baselines, n1 v3 v4, w5 v4 v5
+	expect(`SELECT source = 'mapped ' || $1 FROM mapped_history.position WHERE stream = 'scope'`, "true", railScope.Fingerprint())
+	// the deployed mapping gained routes: loaded again, with the route
+	routeScope := &osmmeta.Scope{Match: map[byte]map[string][]string{'n': {"railway": {"switch"}}, 'w': {"railway": {"rail"}}, 'r': {"type": {"route"}}}}
+	mapped.SetScope(routeScope)
+	if err := mapped.Ensure(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := mapped.Position(ctx, osmmeta.StreamElements); ok {
+		t.Fatal("scope changed: the snapshot must be loaded again")
+	}
+	if ls, err := mapped.LoadSnapshot(ctx, snap, osmmeta.Position{Sequence: 100, Timestamp: t0, Source: "src-a"}); err != nil || ls.Elements != 3 {
+		t.Fatalf("mapped snapshot with routes: %+v %v", ls, err)
+	}
+	mapped.SetScope(routeScope)
+	if err := mapped.Ensure(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := mapped.Position(ctx, osmmeta.StreamElements); !ok {
+		t.Fatal("same scope: loaded again")
+	}
+	// the scope grew: nothing pruned; back to tracks and switches: the
+	// route's history goes with the load, logged
+	expect(`SELECT count(*) FROM mapped_history.history_retention`, "0")
+	expect(`SELECT count(*) FROM mapped_history.element_history WHERE osm_type = 'r'`, "1")
+	mapped.SetScope(railScope)
+	if err := mapped.Ensure(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mapped.LoadSnapshot(ctx, snap, osmmeta.Position{Sequence: 100, Timestamp: t0, Source: "src-a"}); err != nil {
+		t.Fatal(err)
+	}
+	expect(`SELECT count(*) FROM mapped_history.element_history WHERE osm_type = 'r'`, "0")
+	expect(`SELECT string_agg(rule || '|' || rows_deleted, ',') FROM mapped_history.history_retention`, "scope|1")
+	expect(`SELECT count(*) FROM mapped_history.element_history WHERE osm_type <> 'r'`, "6") // the kept elements' trails stay
+	// the history was rebuilt: its primary key, indexes, changes view and
+	// comments are back, nothing left over
+	expect(`SELECT string_agg(indexname, ',' ORDER BY indexname) FROM pg_indexes WHERE schemaname = 'mapped_history' AND tablename = 'element_history'`,
+		"element_history_changeset,element_history_pkey,element_history_sequence,element_history_tags,element_history_timestamp")
+	expect(`SELECT to_regclass('mapped_history.element_history_new') IS NULL, obj_description('mapped_history.element_history'::regclass, 'pg_class') IS NOT NULL`, "true|true")
+	expect(`SELECT count(*) FROM mapped_history.element_changes WHERE osm_type = 'w'`, "2")
+
 	// history turned on after the element metadata was loaded: the snapshot
 	// is loaded again (the elements position is dropped), so the history
 	// starts with baselines; turned off and on again, the same

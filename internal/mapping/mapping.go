@@ -86,6 +86,57 @@ func (r *Result) KeyColumns(table string) (id, geometry string) {
 	return "", ""
 }
 
+// MatchScope is what the tables' mappings match, per element type ('n',
+// 'w', 'r'): tag key -> values, with imposm's "__any__" for any key or
+// value. An element imposm puts in a table has one of these tags (filters,
+// relation types and geometry checks only take more out), so it bounds the
+// elements the metadata needs (elements: mapped).
+func (r *Result) MatchScope() map[byte]map[string][]string {
+	out := map[byte]map[string][]string{}
+	kindType := [kinds]byte{nodes: 'n', ways: 'w', relations: 'r'}
+	add := func(kind int, kvs []map[string]any) {
+		typ := kindType[kind]
+		if out[typ] == nil {
+			out[typ] = map[string][]string{}
+		}
+		for _, kv := range kvs {
+			for key, vals := range kv {
+				for _, v := range asList(vals) {
+					s, ok := v.(string)
+					if !ok {
+						s = fmt.Sprint(v)
+					}
+					if !slices.Contains(out[typ][key], s) {
+						out[typ][key] = append(out[typ][key], s)
+					}
+				}
+			}
+		}
+	}
+	sections := map[int][]string{nodes: {"points"}, ways: {"linestrings", "polygons"}, relations: {"polygons"}}
+	for _, name := range keys(asMap(r.doc["tables"])) {
+		t := asMap(asMap(r.doc["tables"])[name])
+		typ, _ := t["type"].(string)
+		for _, kind := range tableKinds(typ, t) {
+			if typ != "geometry" {
+				add(kind, tableMappings(t, ""))
+				continue
+			}
+			for _, sec := range sections[kind] {
+				if _, ok := asMap(t["type_mappings"])[sec]; ok {
+					add(kind, tableMappings(t, sec))
+				}
+			}
+		}
+	}
+	for _, m := range out {
+		for k := range m {
+			slices.Sort(m[k])
+		}
+	}
+	return out
+}
+
 // PointMatchers returns matchers for point tables without filters.
 func (r *Result) PointMatchers() map[string]TagMatcher {
 	out := map[string]TagMatcher{}

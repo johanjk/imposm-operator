@@ -3,6 +3,7 @@ package testutil
 import (
 	"context"
 	"fmt"
+	pbfosm "github.com/paulmach/osm"
 	"sync"
 	"time"
 
@@ -34,7 +35,9 @@ type FakeMeta struct {
 	ViewLog []string
 	// SingleIDSpace: the id rules EnsureViews last got.
 	SingleIDSpace bool
-	ensured       bool
+	// Scopes: every scope SetScope got (nil included), in order.
+	Scopes  []*osmmeta.Scope
+	ensured bool
 }
 
 // NewFakeMeta returns an empty FakeMeta.
@@ -44,6 +47,12 @@ func NewFakeMeta() *FakeMeta {
 }
 
 func key(v *osmmeta.Version) string { return fmt.Sprintf("%c/%d", v.Type, v.ID) }
+
+func (f *FakeMeta) SetScope(s *osmmeta.Scope) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Scopes = append(f.Scopes, s)
+}
 
 // Ensure creates the (empty) element metadata: views can be made from now
 // on, as in the real store.
@@ -94,7 +103,7 @@ func (f *FakeMeta) LoadSnapshot(ctx context.Context, pbf string, pos osmmeta.Pos
 	var st osmmeta.LoadStats
 	elems := map[string]int32{}
 	var check osmmeta.MetadataCheck
-	bbox, err := osmmeta.ReadSnapshot(ctx, pbf, false, func(tagged bool) bool { return tagged }, func(v *osmmeta.Version) error {
+	bbox, err := osmmeta.ReadSnapshot(ctx, pbf, false, func(typ byte, tags pbfosm.Tags) bool { return typ != 'n' || len(tags) > 0 }, func(v *osmmeta.Version) error {
 		st.Elements++
 		check.Add(v)
 		elems[key(v)] = v.Version

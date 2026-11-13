@@ -109,3 +109,19 @@ mapping: {sources: [{configMapRef: {name: m}}]}
 		t.Fatalf("got %v", err)
 	}
 }
+
+// TestMetadataConfig: spec.metadata.elements picks what the store keeps.
+func TestMetadataConfig(t *testing.T) {
+	for el, want := range map[string][3]bool{ // elements, all nodes, mapped
+		"none": {false, false, false}, "tagged": {true, false, false},
+		"all": {true, true, false}, "mapped": {true, false, true},
+	} {
+		c, err := MetadataConfig("s/x", &v1.MetadataSpec{Elements: el, Schema: "osm_history", Changesets: v1.ChangesetsSpec{Enabled: el == "none"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := [3]bool{c.Elements, c.AllNodes, c.Mapped}; got != want {
+			t.Errorf("%s: %v, want %v", el, got, want)
+		}
+	}
+}

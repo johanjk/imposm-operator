@@ -480,7 +480,7 @@ func TablePrefix(s *v1.ImposmSyncSpec) string {
 }
 
 func validateMetadata(s *v1.ImposmSyncSpec, m *v1.MetadataSpec, mp *field.Path, add func(*field.Error)) {
-	if !slices.Contains([]string{v1.MetadataElementsNone, v1.MetadataElementsTagged, v1.MetadataElementsAll}, m.Elements) {
+	if !slices.Contains([]string{v1.MetadataElementsNone, v1.MetadataElementsTagged, v1.MetadataElementsAll, v1.MetadataElementsMapped}, m.Elements) {
 		add(field.NotSupported(mp.Child("elements"), m.Elements, []string{"none", "tagged", "all"}))
 	}
 	if m.Elements == v1.MetadataElementsNone && !m.Changesets.Enabled {

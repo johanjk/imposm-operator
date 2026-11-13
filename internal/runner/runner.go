@@ -464,6 +464,7 @@ func Metadata(e *engine.Engine, name string, s *v1.ImposmSyncSpec, store *state.
 func MetadataConfig(owner string, md *v1.MetadataSpec) (osmmeta.Config, error) {
 	c := osmmeta.Config{Schema: md.Schema, Owner: owner,
 		Elements: md.Elements != v1.MetadataElementsNone, AllNodes: md.Elements == v1.MetadataElementsAll,
+		Mapped:    md.Elements == v1.MetadataElementsMapped,
 		IndexTags: md.History.IndexTags, Changesets: md.Changesets.Enabled, IndexText: md.Changesets.IndexText,
 		Retention: osmmeta.Retention{MaxVersions: int(md.History.Retention.MaxVersions)}}
 	if c.Elements && md.History.Mode != v1.HistoryModeNone {

@@ -340,6 +340,7 @@ func TestMetadata(t *testing.T) {
 		"bad bbox":              func(m *v1.MetadataSpec) { m.Changesets.BBox = "10,60,5,70" },
 		"credentials":           func(m *v1.MetadataSpec) { m.Changesets.ReplicationURL = "https://u:p@x.example/" },
 		"bad mode":              func(m *v1.MetadataSpec) { m.History.Mode = "all" },
+		"bad elements":          func(m *v1.MetadataSpec) { m.Elements = "matched" },
 		"no area":               func(m *v1.MetadataSpec) { m.Elements, m.History = "none", v1.HistorySpec{Mode: "none"} },
 	} {
 		c := s.DeepCopy()
@@ -350,6 +351,13 @@ func TestMetadata(t *testing.T) {
 	}
 	if errs := Validate(s, nil); len(errs) != 0 {
 		t.Fatalf("valid spec refused: %v", errs)
+	}
+	for _, el := range []string{"tagged", "all", "mapped"} {
+		c := s.DeepCopy()
+		c.Metadata.Elements = el
+		if errs := Validate(c, nil); len(errs) != 0 {
+			t.Errorf("elements %s refused: %v", el, errs)
+		}
 	}
 	c := s.DeepCopy()
 	c.Metadata.Changesets.ReplicationURL = "https://changesets.example:8443/"

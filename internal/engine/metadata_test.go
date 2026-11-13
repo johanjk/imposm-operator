@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 
 	v1 "github.com/johanjk/imposm-operator/api/v1alpha1"
 	"github.com/johanjk/imposm-operator/internal/engine"
+	"github.com/johanjk/imposm-operator/internal/mapping"
 	"github.com/johanjk/imposm-operator/internal/osm"
 	"github.com/johanjk/imposm-operator/internal/osmmeta"
 	"github.com/johanjk/imposm-operator/internal/osmmeta/osmmetatest"
@@ -258,4 +260,61 @@ func TestMetadataChangesets(t *testing.T) {
 		}
 	}
 	t.Fatal("changesets never reached the head")
+}
+
+// TestMetadataScopeFollowsProduction: with elements: mapped the store gets
+// the scope of the deployed import's mapping, so while a mapping change is
+// re-imported the metadata keeps production's scope, and takes the new one
+// with the deploy.
+func TestMetadataScopeFollowsProduction(t *testing.T) {
+	h, md := metaHarness(t)
+	h.Spec.Metadata.Elements = v1.MetadataElementsMapped
+	snap := h.Fixture.SnapshotSequence
+	old := h.Mapping.MatchScope()
+	lastScope := func() map[byte]map[string][]string {
+		t.Helper()
+		if len(md.Scopes) == 0 || md.Scopes[len(md.Scopes)-1] == nil {
+			t.Fatalf("no scope given: %v", md.Scopes)
+		}
+		return md.Scopes[len(md.Scopes)-1].Match
+	}
+	mustOK(t, h.Run(engine.ActionSync))
+	if got := lastScope(); !reflect.DeepEqual(got, old) {
+		t.Fatalf("scope %v, want the mapping's %v", got, old)
+	}
+	// without the buildings table: a smaller scope
+	parts, _ := mapping.LoadDir(testutil.MappingDir())
+	var kept []mapping.Part
+	for _, p := range parts {
+		if !strings.Contains(p.Name, "buildings") && !strings.Contains(p.Name, "generalized") {
+			kept = append(kept, p)
+		}
+	}
+	m, err := mapping.Merge(kept)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reflect.DeepEqual(m.MatchScope(), old) {
+		t.Fatal("test mapping change does not change the scope")
+	}
+	h.Mapping = m
+	h.Spec.MaxDiffsPerRun = 2
+	h.Fixtures.SetHead(snap + 6)
+	for i := 0; ; i++ {
+		r := h.Run(engine.ActionSync)
+		mustOK(t, r)
+		if r.Phase == v1.PhaseReimporting {
+			if got := lastScope(); !reflect.DeepEqual(got, old) {
+				t.Fatalf("run %d, re-import in progress: scope %v, want production's %v", i, got, old)
+			}
+			continue
+		}
+		if i == 0 {
+			t.Fatal("the mapping change deployed in one run: nothing tested")
+		}
+		if got := lastScope(); !reflect.DeepEqual(got, m.MatchScope()) {
+			t.Fatalf("after the deploy: scope %v, want the new mapping's", got)
+		}
+		return
+	}
 }

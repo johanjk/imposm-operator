@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	pbfosm "github.com/paulmach/osm"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -88,7 +89,7 @@ func TestReadSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got []osmmeta.Version
-	gotBBox, err := osmmeta.ReadSnapshot(context.Background(), path, true, func(tagged bool) bool { return tagged }, func(v *osmmeta.Version) error {
+	gotBBox, err := osmmeta.ReadSnapshot(context.Background(), path, true, func(typ byte, tags pbfosm.Tags) bool { return typ != 'n' || len(tags) > 0 }, func(v *osmmeta.Version) error {
 		got = append(got, *v)
 		return nil
 	})
@@ -250,4 +251,44 @@ func readGz(b []byte) ([]osmmeta.Changeset, error) {
 		return nil, err
 	}
 	return osmmeta.ReadChangesets(zr)
+}
+
+// TestScope: a scope accepts an element by its type's tags, with __any__
+// for any key or value; its fingerprint ignores order and duplicates.
+func TestScope(t *testing.T) {
+	s := &osmmeta.Scope{Match: map[byte]map[string][]string{
+		'n': {"railway": {"switch", "signal"}, "shop": {osmmeta.AnyTag}},
+		'w': {"railway": {"rail"}},
+		'r': {osmmeta.AnyTag: {"train"}},
+	}}
+	for _, c := range []struct {
+		typ  byte
+		tags map[string]string
+		want bool
+	}{
+		{'n', map[string]string{"railway": "switch", "ref": "S1"}, true},
+		{'n', map[string]string{"railway": "rail"}, false}, // a way's value
+		{'w', map[string]string{"railway": "rail"}, true},
+		{'w', map[string]string{"railway": "switch"}, false},
+		{'n', map[string]string{"shop": "kiosk"}, true},
+		{'n', nil, false},
+		{'r', map[string]string{"route": "train"}, true},
+		{'r', map[string]string{"route": "bus"}, false},
+	} {
+		if got := s.Keeps(c.typ, c.tags); got != c.want {
+			t.Errorf("%c %v: %v", c.typ, c.tags, got)
+		}
+	}
+	same := &osmmeta.Scope{Match: map[byte]map[string][]string{
+		'r': {osmmeta.AnyTag: {"train"}},
+		'w': {"railway": {"rail", "rail"}},
+		'n': {"shop": {osmmeta.AnyTag}, "railway": {"signal", "switch"}},
+	}}
+	if s.Fingerprint() != same.Fingerprint() {
+		t.Error("equal scopes, different fingerprints")
+	}
+	same.Match['w']["railway"] = []string{"rail", "tram"}
+	if s.Fingerprint() == same.Fingerprint() {
+		t.Error("different scopes, equal fingerprints")
+	}
 }

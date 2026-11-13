@@ -10,11 +10,11 @@ import (
 	"github.com/paulmach/osm/osmpbf"
 )
 
-// ReadSnapshot streams the elements of a PBF snapshot as baseline versions:
-// every way and relation, and the nodes keep accepts (called before the
-// node's content is copied). content: parse node positions, way nodes and
+// ReadSnapshot streams the elements of a PBF snapshot that keep accepts
+// (called with the element's type and tags, before its content is copied)
+// as baseline versions. content: parse node positions, way nodes and
 // relation members. It returns the header's bounding box, if any.
-func ReadSnapshot(ctx context.Context, path string, content bool, keepNode func(tagged bool) bool, fn func(*Version) error) (*BBox, error) {
+func ReadSnapshot(ctx context.Context, path string, content bool, keep func(typ byte, tags osm.Tags) bool, fn func(*Version) error) (*BBox, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -22,7 +22,9 @@ func ReadSnapshot(ctx context.Context, path string, content bool, keepNode func(
 	defer f.Close()
 	sc := osmpbf.New(ctx, f, max(1, min(runtime.GOMAXPROCS(0), 4)))
 	defer sc.Close()
-	sc.FilterNode = func(n *osm.Node) bool { return keepNode(len(n.Tags) > 0) }
+	sc.FilterNode = func(n *osm.Node) bool { return keep('n', n.Tags) }
+	sc.FilterWay = func(w *osm.Way) bool { return keep('w', w.Tags) }
+	sc.FilterRelation = func(r *osm.Relation) bool { return keep('r', r.Tags) }
 	var bbox *BBox
 	if h, err := sc.Header(); err == nil && h.Bounds != nil {
 		b := BBox{MinLon: h.Bounds.MinLon, MinLat: h.Bounds.MinLat, MaxLon: h.Bounds.MaxLon, MaxLat: h.Bounds.MaxLat}

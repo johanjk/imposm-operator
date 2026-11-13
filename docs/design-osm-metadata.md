@@ -93,7 +93,7 @@ are not affected either way.
 
 ```yaml
 metadata:
-  elements: tagged                # none | tagged (default) | all
+  elements: tagged                # none | tagged (default) | all | mapped
   schema: osm_history             # default: <production schema>_history; one per sync
   history:
     mode: none                    # none (default) | versions | full
@@ -175,7 +175,7 @@ CREATE TABLE osm_history.changesets (
   tags jsonb NOT NULL,                  -- created_by, source, hashtags, ...
   bbox geometry(Polygon, 4326));
 
--- where each stream is: elements, history, changesets, pruned, content, missing, bbox
+-- where each stream is: elements, history, scope, changesets, pruned, content, missing, bbox
 CREATE TABLE osm_history.position (stream text PRIMARY KEY, sequence bigint,
   "timestamp" timestamptz, source text, updated_at timestamptz);
 ```
@@ -355,14 +355,42 @@ SELECT name, osm_version, osm_timestamp FROM osm_history.osm_stations WHERE name
 `elements` decides which elements get rows:
 
 - `tagged`: every way and relation, and nodes with at least one tag (about
-  10 % of the nodes; every node an imposm point table can hold). A node that
-  loses its tags keeps its rows: it was kept before.
+  10 % of the nodes; every node an imposm point table can hold).
 - `all`: also untagged nodes, about ten times the rows. Answers "which
   changeset moved a node of this way".
+- `mapped`: only elements with a tag the mapping's tables match on, per
+  element type: a node needs a key and value a point table (or a geometry
+  table's `points`) maps, a way one a linestring or polygon table maps, a
+  relation one a relation, relation member or polygon (multipolygon) table
+  maps; `__any__` as in imposm. This does not repeat imposm's matching: it
+  ignores filters, relation types and geometry checks, which only take
+  elements out, so it keeps a superset of what reaches a table and never
+  drops one that does. For a narrow mapping it is a fraction of `tagged`
+  (measured on the Norway extract with a narrow mapping of about 30
+  tables: 3.0 M of 17.3 M elements).
 
-Filtering further by the mapping (only elements that match a table) is not
-done: imposm decides matches, including through relation membership, and
-duplicating that logic would drift from it.
+An element that has rows keeps them, whatever its later versions' tags: a
+node that loses its tags, or a track its `railway` tag, keeps its trail.
+
+The scope is recorded (`position` stream `scope`: `tagged`, `all`, or
+`mapped` with a fingerprint of what the mapping matches). When it changes,
+by `elements` or by a mapping change that matches other tags, the snapshot
+is loaded again, as elements now in scope have no rows yet. A kept history
+loses the trails of the elements outside the new scope with that load
+(logged in `history_retention`, rule `scope`): they would otherwise stay
+for good, out of every view and retention rule. The load rebuilds
+`element_history` for that: the kept rows are copied into a new table,
+indexed and swapped in, which frees the disk space at once (a `DELETE`
+would keep the table's size and write every deleted row to the WAL).
+Switching an existing sync to `mapped` is how its history shrinks: with
+that narrow mapping, from 17.3 M to 3.0 M history rows (6.3 GB to 1.1 GB)
+and the whole database from 9.4 GB to 2.5 GB, in a 5 minute run. With `mapped`
+the scope is the **deployed** import's mapping: while a mapping change is
+re-imported the metadata keeps production's scope, and takes the new one
+once the new import is deployed. A mapping change that does not change what
+is matched (columns, filters) loads nothing. Tables from before the scope
+position (0.2.0) are taken as `tagged` or `all`, as configured, without a
+load.
 
 ## Run order and consistency
 
@@ -513,7 +541,10 @@ granted to `PUBLIC` by default); see [database.md](database.md).
 - PostGIS (`internal/chaos/osmmeta_pg_test.go`, `make chaos`): snapshot
   load (refused without changeset ids when changesets are on, kept with
   NULL changesets when they are off), diffs with replays and a refused
-  gap, untagged nodes (left out with `tagged`, kept with `all`), the
+  gap, untagged nodes (left out with `tagged`, kept with `all`), `mapped`
+  (only the scope's elements and those kept before, loaded again when the
+  scope changes, refused without one), a scope change and tables from
+  before the scope position, the
   changes view, the join function, changesets reopening and closing,
   every retention rule, deletions from derived diffs (dated by their diff,
   undone when the element re-enters, not undone by a replay), the upgrade
@@ -532,24 +563,31 @@ granted to `PUBLIC` by default); see [database.md](database.md).
 - The fixtures with metadata are generated (`osmmetatest`): the public
   Monaco extract has no changeset ids.
 
-## Sizing (Norway, estimate)
+## Sizing (Norway)
 
 | Table | Rows | Size with indexes |
 |---|---|---|
 | `element_meta`, `tagged` | 17.3 M (measured) | 2.0 GB (measured) |
+| `element_meta`, `mapped` (narrow mapping) | 3.0 M (measured) | 0.36 GB (measured) |
 | `element_meta`, `all` | ~120 M | ~12 GB |
-| `element_history`, `versions`, per year | ~20 M | ~2 GB |
-| `element_history`, `full`, baseline | ~15 M (`tagged`) | ~6 GB |
-| `element_history`, `full`, per year | ~20 M | ~8 GB |
+| `element_history`, `full`, baseline, `tagged` | 17.3 M (measured) | 6.3 GB (measured) |
+| `element_history`, `full`, baseline, `mapped` (narrow mapping) | 3.0 M (measured) | 1.1 GB (measured) |
+| `element_history`, `full`, per year, `tagged` | ~4–5 M | ~1.5–2 GB |
+| `element_history`, `full`, per year, `mapped` (narrow mapping) | ~0.3 M | ~0.12 GB |
 | `changesets`, Norway bbox, per year | ~300 k | ~0.3 GB |
 
-`element_meta` measured on the public Norway extract (November 2026: 4.3 M
-nodes, 12.2 M ways, 0.8 M relations; no changeset ids, which a source with
-metadata adds as one `bigint` per row). The rest are estimates.
+Measured on the public Norway extract (November 2026: 4.3 M nodes, 12.2 M
+ways, 0.8 M relations; no changeset ids, which a source with metadata adds
+as one `bigint` per row). The yearly growth is from the 30 daily diffs
+4940-4969: 5-79 k elements a day (typically about 10 k), of which the narrow
+mapping's scope matched 305-1434 (mean 805), at about 365 bytes per history
+row with indexes. `versions` rows are about a third of `full` ones. `all`
+and `changesets` are estimates.
 
 ## Open questions
 
-1. Is `tagged` the right default, or do users need node moves (`all`)?
+1. Is `tagged` the right default, or should it be `mapped` (smaller, follows
+   the mapping), with `all` for node moves?
 2. Changeset backfill: the planet changeset dump (`changesets-latest.osm.bz2`)
    would give the changesets of the snapshot's elements. Worth a one-off
    job, or is "changesets from the sync's start on" enough?

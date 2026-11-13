@@ -13,14 +13,46 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/paulmach/osm"
 
 	"github.com/johanjk/imposm-operator/internal/strutil"
 )
 
 // Postgres keeps the metadata tables in PostgreSQL.
 type Postgres struct {
-	pool *pgxpool.Pool
-	cfg  Config
+	pool  *pgxpool.Pool
+	cfg   Config
+	scope *Scope
+}
+
+// SetScope: see Store.
+func (p *Postgres) SetScope(s *Scope) { p.scope = s }
+
+// scopeID names which elements are kept, for the scope position.
+func (p *Postgres) scopeID() (string, error) {
+	switch {
+	case p.cfg.Mapped && p.scope == nil:
+		return "", ErrNoScope
+	case p.cfg.Mapped:
+		return "mapped " + p.scope.Fingerprint(), nil
+	case p.cfg.AllNodes:
+		return "all", nil
+	}
+	return "tagged", nil
+}
+
+// keeps: whether an element with these tags gets rows (elements: tagged:
+// every way and relation, nodes with tags; all: every element; mapped: the
+// elements the scope accepts). An element that has rows keeps them,
+// whatever its later versions' tags.
+func (p *Postgres) keeps(typ byte, tags map[string]string) bool {
+	switch {
+	case p.cfg.Mapped:
+		return p.scope.Keeps(typ, tags)
+	case p.cfg.AllNodes || typ != 'n':
+		return true
+	}
+	return len(tags) > 0
 }
 
 // NewPostgres validates the config's names.
@@ -42,6 +74,7 @@ const (
 	tPosition   = "position"
 	tStaging    = "snapshot_load"
 	tMetaNew    = "element_meta_new"
+	tHistoryNew = "element_history_new"
 	fElement    = "element"
 	vChanges    = "element_changes"
 )
@@ -106,9 +139,6 @@ func (p *Postgres) Ensure(ctx context.Context) error {
 			sequence bigint NOT NULL, recorded_at timestamptz NOT NULL DEFAULT now(),
 			`+contentDDL+`,
 			CONSTRAINT `+quote("element_history_pkey")+` PRIMARY KEY (osm_type, osm_id, version))`,
-			`CREATE INDEX IF NOT EXISTS `+quote("element_history_changeset")+` ON `+p.t(tHistory)+` (changeset)`,
-			`CREATE INDEX IF NOT EXISTS `+quote("element_history_timestamp")+` ON `+p.t(tHistory)+` ("timestamp") WHERE action <> 'baseline'`,
-			`CREATE INDEX IF NOT EXISTS `+quote("element_history_sequence")+` ON `+p.t(tHistory)+` USING brin (sequence)`,
 			`CREATE TABLE IF NOT EXISTS `+p.t(tSuperseded)+` (
 			osm_type "char" NOT NULL, osm_id bigint NOT NULL, version integer NOT NULL,
 			superseded_at timestamptz NOT NULL,
@@ -120,11 +150,11 @@ func (p *Postgres) Ensure(ctx context.Context) error {
 			`CREATE TABLE IF NOT EXISTS `+p.t(tRetention)+` (
 			id bigserial PRIMARY KEY, at timestamptz NOT NULL DEFAULT now(), rule text NOT NULL,
 			cutoff timestamptz, rows_deleted bigint NOT NULL DEFAULT 0, rows_cleared bigint NOT NULL DEFAULT 0)`)
-		tagsIdx := quote("element_history_tags")
-		if p.cfg.Full() && p.cfg.IndexTags {
-			add(`CREATE INDEX IF NOT EXISTS ` + tagsIdx + ` ON ` + p.t(tHistory) + ` USING gin (tags jsonb_path_ops) WHERE action <> 'baseline'`)
-		} else {
-			add(`DROP INDEX IF EXISTS ` + quote(p.cfg.Schema) + `.` + tagsIdx)
+		for _, ix := range p.historyIndexDefs() {
+			add(`CREATE INDEX IF NOT EXISTS ` + quote(ix[0]) + ` ON ` + p.t(tHistory) + ` ` + ix[1])
+		}
+		if !p.cfg.Full() || !p.cfg.IndexTags {
+			add(`DROP INDEX IF EXISTS ` + quote(p.cfg.Schema) + `.` + quote("element_history_tags"))
 		}
 		if p.cfg.Full() {
 			add(p.changesView())
@@ -144,6 +174,18 @@ func (p *Postgres) Ensure(ctx context.Context) error {
 		} else {
 			add(`DROP INDEX IF EXISTS ` + quote(p.cfg.Schema) + `.` + textIdx)
 		}
+	}
+	if p.cfg.Elements {
+		id, err := p.scopeID()
+		if err != nil {
+			return err
+		}
+		// tables from before the scope position kept tagged or all: taken
+		// as they are; mapped is new, loaded again
+		add(`INSERT INTO `+p.t(tPosition)+` (stream, source) SELECT `+lit(StreamScope)+`, `+lit(id)+`
+			WHERE `+fmt.Sprint(!p.cfg.Mapped)+` AND NOT EXISTS (SELECT 1 FROM `+p.t(tPosition)+` WHERE stream = `+lit(StreamScope)+`)`,
+			`DELETE FROM `+p.t(tPosition)+` WHERE stream = `+lit(StreamElements)+
+				` AND NOT EXISTS (SELECT 1 FROM `+p.t(tPosition)+` WHERE stream = `+lit(StreamScope)+` AND source = `+lit(id)+`)`)
 	}
 	if p.cfg.HasHistory() {
 		add(`DELETE FROM ` + p.t(tPosition) + ` WHERE stream = ` + lit(StreamElements) +
@@ -225,6 +267,20 @@ const metaColumns = ` (
 	"timestamp" timestamptz NOT NULL, changeset bigint, deleted boolean NOT NULL DEFAULT false,
 	sequence bigint NOT NULL, deleted_at timestamptz)`
 
+// historyIndexDefs are the history's indexes besides its primary key: name
+// and definition.
+func (p *Postgres) historyIndexDefs() [][2]string {
+	defs := [][2]string{
+		{"element_history_changeset", `(changeset)`},
+		{"element_history_timestamp", `("timestamp") WHERE action <> 'baseline'`},
+		{"element_history_sequence", `USING brin (sequence)`},
+	}
+	if p.cfg.Full() && p.cfg.IndexTags {
+		defs = append(defs, [2]string{"element_history_tags", `USING gin (tags jsonb_path_ops) WHERE action <> 'baseline'`})
+	}
+	return defs
+}
+
 // metaIndexDefs are the element metadata table's indexes: name and
 // definition.
 var metaIndexDefs = [][2]string{
@@ -271,7 +327,7 @@ func (p *Postgres) viewSQL(v View) string {
 
 // ownNames are the store's own tables, functions and views.
 var ownNames = map[string]bool{tMeta: true, tHistory: true, tSuperseded: true, tBreaks: true, tRetention: true,
-	tChangesets: true, tPosition: true, tStaging: true, tMetaNew: true, fElement: true, vChanges: true}
+	tChangesets: true, tPosition: true, tStaging: true, tMetaNew: true, tHistoryNew: true, fElement: true, vChanges: true}
 
 func (p *Postgres) EnsureViews(ctx context.Context, singleIDSpace bool, views []View) error {
 	var conflicts []string
@@ -624,11 +680,47 @@ func (p *Postgres) content(v *Version) []any {
 
 func typeStr(b byte) string { return string(rune(b)) }
 
+// historyRebuild keeps only the history of the elements in table (the new
+// element metadata): a scope that keeps fewer elements can drop most of
+// the history, so the kept rows are copied into a new table, indexed after
+// the copy, and swapped in (deleting them would leave the table's size on
+// disk, and write every deleted row to the WAL). Logged like retention.
+func (p *Postgres) historyRebuild(table string) []string {
+	h, n, sch := p.t(tHistory), p.t(tHistoryNew), quote(p.cfg.Schema)
+	in := func(alias string) string {
+		return `EXISTS (SELECT 1 FROM ` + table + ` m WHERE m.osm_type = ` + alias + `.osm_type AND m.osm_id = ` + alias + `.osm_id)`
+	}
+	stmts := []string{`DROP TABLE IF EXISTS ` + n, `CREATE TABLE ` + n + ` (LIKE ` + h + ` INCLUDING DEFAULTS)`,
+		`INSERT INTO ` + n + ` SELECT h.* FROM ` + h + ` h WHERE ` + in("h"),
+		`INSERT INTO ` + p.t(tRetention) + ` (rule, rows_deleted)
+		 SELECT 'scope', d FROM (SELECT (SELECT count(*) FROM ` + h + `) - (SELECT count(*) FROM ` + n + `) AS d) x WHERE d > 0`,
+		`DELETE FROM ` + p.t(tSuperseded) + ` u WHERE NOT ` + in("u"),
+		`ALTER TABLE ` + n + ` ADD CONSTRAINT ` + quote("element_history_pkey_new") + ` PRIMARY KEY (osm_type, osm_id, version)`}
+	for _, ix := range p.historyIndexDefs() {
+		stmts = append(stmts, `CREATE INDEX `+quote(ix[0]+"_new")+` ON `+n+` `+ix[1])
+	}
+	// the changes view depends on the table: recreated on the new one
+	stmts = append(stmts, `DROP VIEW IF EXISTS `+p.t(vChanges), `DROP TABLE `+h,
+		`ALTER TABLE `+n+` RENAME TO `+quote(tHistory),
+		`ALTER TABLE `+h+` RENAME CONSTRAINT `+quote("element_history_pkey_new")+` TO `+quote("element_history_pkey"))
+	for _, ix := range p.historyIndexDefs() {
+		stmts = append(stmts, `ALTER INDEX `+sch+`.`+quote(ix[0]+"_new")+` RENAME TO `+quote(ix[0]))
+	}
+	if p.cfg.Full() {
+		stmts = append(stmts, p.changesView())
+	}
+	return stmts
+}
+
 // LoadSnapshot: see Store.
 func (p *Postgres) LoadSnapshot(ctx context.Context, pbf string, pos Position) (LoadStats, error) {
 	var st LoadStats
 	if !p.cfg.Elements {
 		return st, errors.New("osmmeta: element metadata is not enabled")
+	}
+	scope, err := p.scopeID()
+	if err != nil {
+		return st, err
 	}
 	staging := p.t(tStaging)
 	if _, err := p.pool.Exec(ctx, `DROP TABLE IF EXISTS `+staging+`; CREATE UNLOGGED TABLE `+staging+` (
@@ -641,9 +733,9 @@ func (p *Postgres) LoadSnapshot(ctx context.Context, pbf string, pos Position) (
 		_, _ = p.pool.Exec(c, `DROP TABLE IF EXISTS `+staging)
 	}()
 	var check MetadataCheck
-	keepNode := func(tagged bool) bool { return p.cfg.AllNodes || tagged }
+	keep := func(typ byte, tags osm.Tags) bool { return p.keeps(typ, tagMap(tags)) }
 	rs := newRowSource(ctx, func(emit func([]any) error) error {
-		bbox, err := ReadSnapshot(ctx, pbf, p.cfg.Full(), keepNode, func(v *Version) error {
+		bbox, err := ReadSnapshot(ctx, pbf, p.cfg.Full(), keep, func(v *Version) error {
 			st.Elements++
 			check.Add(v)
 			row := append([]any{typeStr(v.Type), v.ID, v.Version, v.Timestamp, nullID(v.Changeset)}, p.content(v)...)
@@ -653,7 +745,7 @@ func (p *Postgres) LoadSnapshot(ctx context.Context, pbf string, pos Position) (
 		return err
 	})
 	cols := append([]string{"osm_type", "osm_id", "version", "timestamp", "changeset"}, contentCols...)
-	_, err := p.pool.CopyFrom(ctx, pgx.Identifier{p.cfg.Schema, tStaging}, cols, rs)
+	_, err = p.pool.CopyFrom(ctx, pgx.Identifier{p.cfg.Schema, tStaging}, cols, rs)
 	rs.drain()
 	if err != nil {
 		return st, fmt.Errorf("osmmeta: loading %s: %w", pbf, err)
@@ -676,6 +768,18 @@ func (p *Postgres) LoadSnapshot(ctx context.Context, pbf string, pos Position) (
 			var kept bool
 			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM `+p.t(tHistory)+`)`).Scan(&kept); err != nil {
 				return err
+			}
+			prev, hadScope, err := position(ctx, tx, p.t(tPosition), StreamScope)
+			if err != nil {
+				return err
+			}
+			if kept && (!hadScope || prev.Source != scope) {
+				// fewer elements kept (the scope changed, or a history from
+				// before the scope position goes mapped: tagged and all take
+				// such tables as they are, without a load): the history of
+				// those now outside it goes, logged like retention; it would
+				// otherwise stay for good, out of every view and rule
+				stmts = append(stmts, p.historyRebuild(newT)...)
 			}
 			stmts = append(stmts,
 				// a history kept across a source change records the break
@@ -713,6 +817,9 @@ func (p *Postgres) LoadSnapshot(ctx context.Context, pbf string, pos Position) (
 		}
 		// the new element_meta and the recreated views have none yet
 		if err := p.syncComments(ctx, tx); err != nil {
+			return err
+		}
+		if err := p.setPos(ctx, tx, StreamScope, Position{Sequence: pos.Sequence, Timestamp: pos.Timestamp, Source: scope}); err != nil {
 			return err
 		}
 		if p.cfg.HasHistory() {
@@ -765,6 +872,9 @@ func (p *Postgres) ApplyDiffs(ctx context.Context, files []DiffFile, to Position
 	if !p.cfg.Elements {
 		return errors.New("osmmeta: element metadata is not enabled")
 	}
+	if _, err := p.scopeID(); err != nil {
+		return err
+	}
 	if len(files) == 0 {
 		return nil
 	}
@@ -780,7 +890,7 @@ func (p *Postgres) ApplyDiffs(ctx context.Context, files []DiffFile, to Position
 		}
 		if _, err := tx.Exec(ctx, `CREATE TEMP TABLE osmmeta_chunk (
 			osm_type "char", osm_id bigint, version integer, "timestamp" timestamptz, changeset bigint,
-			action text, tagged boolean, sequence bigint, diff_ts timestamptz, `+contentDDL+`) ON COMMIT DROP`); err != nil {
+			action text, wanted boolean, sequence bigint, diff_ts timestamptz, `+contentDDL+`) ON COMMIT DROP`); err != nil {
 			return err
 		}
 		var check MetadataCheck
@@ -789,7 +899,7 @@ func (p *Postgres) ApplyDiffs(ctx context.Context, files []DiffFile, to Position
 				err := ReadChangeFile(f.Path, ReadOptions{Content: p.cfg.Full()}, func(v *Version) error {
 					check.Add(v)
 					return emit(append([]any{typeStr(v.Type), v.ID, v.Version, v.Timestamp, nullID(v.Changeset),
-						v.Action, v.Tagged(), f.Sequence, tsArg(f.Timestamp)}, p.content(v)...))
+						v.Action, p.keeps(v.Type, v.Tags), f.Sequence, tsArg(f.Timestamp)}, p.content(v)...))
 				})
 				if err != nil {
 					return err
@@ -797,7 +907,7 @@ func (p *Postgres) ApplyDiffs(ctx context.Context, files []DiffFile, to Position
 			}
 			return nil
 		})
-		cols := append([]string{"osm_type", "osm_id", "version", "timestamp", "changeset", "action", "tagged", "sequence", "diff_ts"}, contentCols...)
+		cols := append([]string{"osm_type", "osm_id", "version", "timestamp", "changeset", "action", "wanted", "sequence", "diff_ts"}, contentCols...)
 		_, err = tx.CopyFrom(ctx, pgx.Identifier{"osmmeta_chunk"}, cols, rs)
 		rs.drain()
 		if err != nil {
@@ -806,11 +916,11 @@ func (p *Postgres) ApplyDiffs(ctx context.Context, files []DiffFile, to Position
 		if err := check.Err(p.cfg.Changesets); err != nil {
 			return err
 		}
-		// An untagged node is kept when an earlier version was (it has rows
-		// already in table, or a tagged version in this chunk).
+		// An element is kept when a version in this chunk is wanted, or an
+		// earlier version was (it has rows already in table): a node that
+		// loses its tags, or a track its railway tag, keeps its trail.
 		keep := func(table string) string {
-			return `(c.osm_type <> 'n' OR ` + fmt.Sprint(p.cfg.AllNodes) + ` OR q.any_tagged
-				OR EXISTS (SELECT 1 FROM ` + p.t(table) + ` x WHERE x.osm_type = 'n' AND x.osm_id = c.osm_id))`
+			return `(q.any_wanted OR EXISTS (SELECT 1 FROM ` + p.t(table) + ` x WHERE x.osm_type = c.osm_type AND x.osm_id = c.osm_id))`
 		}
 		// A deletion is dated by its diff, not by its own timestamp: diffs
 		// derived by comparing two extracts (regional extracts', e.g.
@@ -821,7 +931,7 @@ func (p *Postgres) ApplyDiffs(ctx context.Context, files []DiffFile, to Position
 			FROM (SELECT sequence, max("timestamp") AS ts FROM osmmeta_chunk GROUP BY 1) m
 			WHERE c.diff_ts IS NULL AND c.sequence = m.sequence`,
 			`CREATE TEMP TABLE osmmeta_q ON COMMIT DROP AS
-			SELECT osm_type, osm_id, bool_or(tagged) AS any_tagged FROM osmmeta_chunk GROUP BY 1, 2`,
+			SELECT osm_type, osm_id, bool_or(wanted) AS any_wanted FROM osmmeta_chunk GROUP BY 1, 2`,
 			// the newest version wins, and of the same version (a derived
 			// deletion repeats it) the later diff; a replayed diff never
 			// undoes a later one

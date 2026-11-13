@@ -74,10 +74,13 @@ type ImposmSyncSpec struct {
 
 // MetadataSpec: see ImposmSyncSpec.Metadata and docs/design-osm-metadata.md.
 type MetadataSpec struct {
-	// Elements whose metadata is kept: none, tagged (every way and relation,
-	// and nodes with tags), or all (also untagged nodes, about ten times the
-	// rows).
-	// +kubebuilder:validation:Enum=none;tagged;all
+	// Elements whose metadata is kept: none; tagged (every way and
+	// relation, and nodes with tags); all (also untagged nodes, about ten
+	// times the rows); or mapped (only elements with a tag the mapping's
+	// tables match on: for a narrow mapping a fraction of tagged). With
+	// mapped the scope follows the deployed import's mapping; a change of
+	// either loads the snapshot again.
+	// +kubebuilder:validation:Enum=none;tagged;all;mapped
 	// +kubebuilder:default=tagged
 	// +optional
 	Elements string `json:"elements,omitempty"`
@@ -171,6 +174,7 @@ const (
 	MetadataElementsNone   = "none"
 	MetadataElementsTagged = "tagged"
 	MetadataElementsAll    = "all"
+	MetadataElementsMapped = "mapped"
 	HistoryModeNone        = "none"
 	HistoryModeVersions    = "versions"
 	HistoryModeFull        = "full"

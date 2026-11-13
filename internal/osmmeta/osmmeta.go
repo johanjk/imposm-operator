@@ -84,7 +84,10 @@ const (
 	// at Sequence. Without it (history turned on, or on again, after the
 	// element metadata was loaded) Ensure drops the elements position, so
 	// the snapshot is loaded again and the history starts with baselines.
-	StreamHistory    = "history"
+	StreamHistory = "history"
+	// StreamScope: Source is which elements the element metadata was
+	// loaded with: tagged, all, or mapped and the scope's fingerprint.
+	StreamScope      = "scope"
 	StreamChangesets = "changesets"
 	StreamPruned     = "pruned"     // Timestamp: the last finished pruning
 	StreamContent    = "content"    // Timestamp: content cleared up to here
@@ -105,6 +108,9 @@ type Config struct {
 	Elements bool
 	// AllNodes keeps untagged nodes too (elements: all).
 	AllNodes bool
+	// Mapped keeps only the elements the deployed mapping can import
+	// (elements: mapped), by the scope SetScope gives.
+	Mapped bool
 	// History: "" (none), HistoryVersions or HistoryFull.
 	History    string
 	IndexTags  bool
@@ -253,8 +259,13 @@ type Stats struct {
 // Store keeps the metadata tables (Postgres; testutil.FakeMeta for engine
 // tests).
 type Store interface {
+	// SetScope gives the scope of the deployed import's mapping, before
+	// Ensure; only used with Config.Mapped.
+	SetScope(s *Scope)
 	// Ensure creates the schema, tables, indexes and the changes view the
-	// config needs.
+	// config needs. When the elements kept changed (elements: tagged, all
+	// or mapped, or the mapped scope), it drops the elements position: the
+	// snapshot is loaded again.
 	Ensure(ctx context.Context) error
 	Position(ctx context.Context, stream string) (Position, bool, error)
 	SetPosition(ctx context.Context, stream string, p Position) error

@@ -546,11 +546,12 @@
         },
         "elements": {
           "default": "tagged",
-          "description": "Elements whose metadata is kept: none, tagged (every way and relation,\nand nodes with tags), or all (also untagged nodes, about ten times the\nrows).",
+          "description": "Elements whose metadata is kept: none; tagged (every way and\nrelation, and nodes with tags); all (also untagged nodes, about ten\ntimes the rows); or mapped (only elements with a tag the mapping's\ntables match on: for a narrow mapping a fraction of tagged). With\nmapped the scope follows the deployed import's mapping; a change of\neither loads the snapshot again.",
           "enum": [
             "none",
             "tagged",
-            "all"
+            "all",
+            "mapped"
           ],
           "type": "string"
         },

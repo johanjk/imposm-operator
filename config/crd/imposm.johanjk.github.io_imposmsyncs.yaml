@@ -606,13 +606,17 @@ spec:
                     elements:
                       default: tagged
                       description: |-
-                        Elements whose metadata is kept: none, tagged (every way and relation,
-                        and nodes with tags), or all (also untagged nodes, about ten times the
-                        rows).
+                        Elements whose metadata is kept: none; tagged (every way and
+                        relation, and nodes with tags); all (also untagged nodes, about ten
+                        times the rows); or mapped (only elements with a tag the mapping's
+                        tables match on: for a narrow mapping a fraction of tagged). With
+                        mapped the scope follows the deployed import's mapping; a change of
+                        either loads the snapshot again.
                       enum:
                         - none
                         - tagged
                         - all
+                        - mapped
                       type: string
                     history:
                       description: HistorySpec keeps every version of an element seen since the sync started.

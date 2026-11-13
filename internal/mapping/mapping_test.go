@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -277,5 +278,56 @@ generalized_tables:
 		if id, geom := r.KeyColumns(table); id != want[0] || geom != want[1] {
 			t.Errorf("%s: %q %q, want %q", table, id, geom, want)
 		}
+	}
+}
+
+// TestMatchScope: per element type, the tags any table matches on: point
+// tables feed nodes, linestrings ways, polygons ways and (multipolygon)
+// relations, relation tables relations, and a geometry table per
+// type_mappings section; mappings (plural) count too.
+func TestMatchScope(t *testing.T) {
+	part := `
+tables:
+  switches:
+    type: point
+    columns: [{name: osm_id, type: id}, {name: geometry, type: geometry}, {name: ref, key: ref, type: string}]
+    filters: {require: {ref: [__any__]}}
+    mapping: {railway: [switch]}
+  tracks:
+    type: linestring
+    columns: [{name: osm_id, type: id}, {name: geometry, type: geometry}]
+    mapping: {railway: [rail, tram]}
+  areas:
+    type: polygon
+    columns: [{name: osm_id, type: id}, {name: geometry, type: geometry}]
+    mapping: {landuse: [railway]}
+  routes:
+    type: relation
+    columns: [{name: osm_id, type: id}]
+    relation_types: [route]
+    mapping: {route: [train]}
+  platforms:
+    type: geometry
+    columns: [{name: osm_id, type: id}, {name: geometry, type: geometry}]
+    type_mappings:
+      points: {public_transport: [platform]}
+      linestrings: {railway: [platform]}
+  anything:
+    type: point
+    columns: [{name: osm_id, type: id}, {name: geometry, type: geometry}]
+    mappings:
+      shops: {mapping: {shop: [__any__]}}
+`
+	r, err := Merge([]Part{{Name: "a", Data: []byte(part)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[byte]map[string][]string{
+		'n': {"railway": {"switch"}, "public_transport": {"platform"}, "shop": {"__any__"}},
+		'w': {"railway": {"platform", "rail", "tram"}, "landuse": {"railway"}},
+		'r': {"landuse": {"railway"}, "route": {"train"}},
+	}
+	if got := r.MatchScope(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got  %v\nwant %v", got, want)
 	}
 }
