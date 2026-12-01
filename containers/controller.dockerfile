@@ -5,7 +5,7 @@
 # .github/dependabot.yml).
 # Pure Go: built on the build machine's platform, cross-compiled for the
 # target (no emulation for multi-platform builds).
-FROM --platform=$BUILDPLATFORM golang:1.26.10-bookworm@sha256:5de7c99eb78ca5e515a4c340235d0955ec5964a5071c492c15503d7c267da473 AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.3-bookworm@sha256:dc0963f32053e4bc451d24d87e3892d42d01021b61f093e98eb95c0352bb84b0 AS build
 ARG TARGETOS TARGETARCH
 ARG VERSION=dev
 # set by docker/metadata-action in CI (the image version)
